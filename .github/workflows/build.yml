@@ -1,0 +1,19 @@
+name: Build 32-bit exe
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Compile
+        shell: cmd
+        run: cl /nologo /O2 /GL /Gy /MT /EHsc /std:c++17 /DNDEBUG main.cpp /Fe:TaskMgrDark.exe /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaskMgrDark-x86
+          path: TaskMgrDark.exe
