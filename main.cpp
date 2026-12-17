@@ -701,8 +701,10 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
     RECT hr;
     if (!Header_GetItemRect(g_hdr, col, &hr)) return;
     POINT o = {0, 0}; MapWindowPoints(g_hdr, g_list, &o, 1);
-    RECT rc = {hr.left + o.x, cd->nmcd.rc.top, hr.right + o.x, cd->nmcd.rc.bottom};
-    if (rc.right <= rc.left) return;
+    RECT ir;
+    if (!ListView_GetItemRect(g_list, idx, &ir, LVIR_BOUNDS)) return;
+    RECT rc = {hr.left + o.x, ir.top, hr.right + o.x, ir.bottom};
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
 
     const Row& r = g_rows[idx];
     COLORREF bg = g_curSel ? C_SEL : C_LIST;
