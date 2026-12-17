@@ -494,6 +494,11 @@ static void Sample() {
                 pr->name = nm;
                 pr->key = Lower(pr->path.empty() ? pr->image : pr->path);
                 pr->isWin = pr->path.empty() ? (pr->session == 0) : (pr->key.rfind(g_sysDir, 0) == 0);
+                if (pr->path.empty()) {
+                    static const wchar_t* kSys[] = {L"csrss.exe", L"dwm.exe", L"fontdrvhost.exe", L"winlogon.exe",
+                                                    L"wininit.exe", L"smss.exe", L"lsass.exe", L"services.exe", L"svchost.exe"};
+                    for (const wchar_t* sname : kSys) if (_wcsicmp(pr->image.c_str(), sname) == 0) { pr->isWin = true; break; }
+                }
                 pr->cpuPrev = cur; pr->ioPrev = io;
                 if (!pr->path.empty()) {
                     { std::lock_guard<std::mutex> lk(g_qm); g_q.push_back({pid, pr->create, pr->path}); }
