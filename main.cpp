@@ -29,6 +29,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <objbase.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
