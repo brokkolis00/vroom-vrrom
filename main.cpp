@@ -132,12 +132,12 @@ static float THdr(double pct)   { return pct <= 0.0 ? 0.f : (float)std::min(1.0,
 
 // ---------------------------------------------------------------- globals ----
 enum {
-    ID_TIMER = 1,
+    ID_TIMER = 1, ID_TIMER_ETW = 2,
     IDM_RUN = 100, IDM_EXIT, IDM_TOP, IDM_REFRESH,
     IDM_SPEED_HIGH, IDM_SPEED_NORMAL, IDM_SPEED_LOW, IDM_SPEED_PAUSED,
     IDM_EXPANDALL, IDM_COLLAPSEALL,
     IDM_ENDTASK, IDM_TOGGLE, IDM_OPENLOC, IDM_SEARCH, IDM_PROPS,
-    IDM_CPU_OVERALL, IDM_CPU_LOGICAL, IDM_KERNEL
+    IDM_CPU_OVERALL, IDM_CPU_LOGICAL, IDM_KERNEL, IDM_SUMMARY
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
@@ -164,7 +164,9 @@ static bool g_trackingMouse = false;
 
 static bool g_topmost = false, g_simple = false;
 static UINT g_interval = 1000;
-static bool g_paused = false, g_firstTick = true;
+static bool g_paused = false, g_firstTick = true, g_timerSuspended = false;
+static bool g_summary = false;                 // Performance tab 'graph summary' (small) view
+static RECT g_savedRc = {0, 0, 0, 0};
 static int  g_speedCmd = IDM_SPEED_NORMAL;
 
 static int  g_sortCol = 0;
@@ -306,6 +308,7 @@ static std::wstring FileDesc(const wchar_t* path) {
 }
 static void WorkerMain() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     std::unordered_map<std::wstring, std::pair<std::wstring, int>> cache;
     for (;;) {
         Req rq;
@@ -532,6 +535,8 @@ static BOOL CALLBACK EnumWnd(HWND h, LPARAM) {
     return TRUE;
 }
 
+static void RefreshWindows() { g_wins.clear(); EnumWindows(EnumWnd, 0); }
+
 static double g_cpuTotal = 0, g_memPct = 0, g_diskPct = 0, g_netPct = 0;
 static ULONGLONG g_pI, g_pK, g_pU;
 
@@ -614,8 +619,7 @@ static void Sample() {
         else { it->second->seen = false; ++it; }
     }
 
-    g_wins.clear();
-    EnumWindows(EnumWnd, 0);
+    if (g_tab == 0) RefreshWindows();           // window info is only needed by the Processes tab
 
     // totals ---------------------------------------------------------------
     FILETIME fi, fk, fu;
@@ -861,7 +865,7 @@ static void LoadGpus() {
             GpuAdapter g;
             g.name = Trim(d.Description); g.ded = d.DedicatedVideoMemory; g.shared = d.SharedSystemMemory;
             wchar_t k[48]; swprintf(k, 48, L"luid_0x%08X_0x%08X", (unsigned)d.AdapterLuid.HighPart, (unsigned)d.AdapterLuid.LowPart);
-            g.luidKey = k;
+            g.luidKey = Lower(k);
             LARGE_INTEGER ver{};
             if (SUCCEEDED(a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &ver))) {
                 wchar_t v[48];
@@ -899,27 +903,38 @@ static bool PdhArray(PDH_HCOUNTER c, PDH_FMT_COUNTERVALUE_ITEM_W*& items, DWORD&
 static bool PdhValid(const PDH_FMT_COUNTERVALUE_ITEM_W& it) {
     return it.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || it.FmtValue.CStatus == PDH_CSTATUS_NEW_DATA;
 }
+static bool NameHas(const wchar_t* nm, const std::wstring& needle) {      // needle must be lower-case
+    if (needle.empty()) return true;
+    wchar_t buf[256]; size_t n = wcslen(nm); if (n > 255) n = 255;
+    memcpy(buf, nm, n * sizeof(wchar_t)); buf[n] = 0;
+    CharLowerBuffW(buf, (DWORD)n);
+    return wcsstr(buf, needle.c_str()) != nullptr;
+}
+static int g_gInst = 0;                                                      // engine instances the driver reports
 static void GpuSample() {
     if (!g_gpuOk || PdhCollectQueryData(g_gQ) != ERROR_SUCCESS) return;
     const std::wstring want = g_gpus.empty() ? std::wstring() : g_gpus[0].luidKey;
     PDH_FMT_COUNTERVALUE_ITEM_W* it = nullptr; DWORD n = 0;
     if (PdhArray(g_gcEng, it, n)) {
+        g_gInst = (int)n;
+        bool filter = false;                       // filter by adapter only if some instance really matches it
+        if (!want.empty()) for (DWORD i = 0; i < n && !filter; i++) if (it[i].szName && NameHas(it[i].szName, want)) filter = true;
         struct E { int type; double sum; };
         static std::unordered_map<std::wstring, E> eng;
         eng.clear();
         for (DWORD i = 0; i < n; i++) {
             const wchar_t* nm = it[i].szName;
             if (!nm || !PdhValid(it[i])) continue;
-            if (!want.empty() && !wcsstr(nm, want.c_str())) continue;
+            if (filter && !NameHas(nm, want)) continue;
             const wchar_t* e = wcsstr(nm, L"_eng_");
             const wchar_t* t = wcsstr(nm, L"_engtype_");
             if (!e || !t || t < e + 5) continue;
             int type = -1; const wchar_t* ty = t + 9;
-            if (!wcscmp(ty, L"3D")) type = GE_3D;
-            else if (!wcscmp(ty, L"Copy")) type = GE_COPY;
-            else if (!wcscmp(ty, L"VideoDecode")) type = GE_DEC;
-            else if (!wcscmp(ty, L"VideoEncode")) type = GE_ENC;
-            else if (!wcscmp(ty, L"VideoProcessing")) type = GE_PROC;
+            if (!_wcsicmp(ty, L"3D")) type = GE_3D;
+            else if (!_wcsicmp(ty, L"Copy")) type = GE_COPY;
+            else if (!_wcsicmp(ty, L"VideoDecode")) type = GE_DEC;
+            else if (!_wcsicmp(ty, L"VideoEncode")) type = GE_ENC;
+            else if (!_wcsicmp(ty, L"VideoProcessing")) type = GE_PROC;
             if (type < 0) continue;
             if (type == GE_PROC) g_gSawProc = true;
             E& x = eng[std::wstring(e + 5, t)];
@@ -933,13 +948,15 @@ static void GpuSample() {
             g_gEng[i].push((float)g_gNow[i]);
             g_gUtil = std::max(g_gUtil, g_gNow[i]);
         }
-    }
+    } else g_gInst = 0;
     auto memSum = [&](PDH_HCOUNTER c) -> ULONGLONG {
-        PDH_FMT_COUNTERVALUE_ITEM_W* m = nullptr; DWORD cnt = 0; double s = 0;
-        if (c && PdhArray(c, m, cnt))
-            for (DWORD i = 0; i < cnt; i++)
-                if (m[i].szName && PdhValid(m[i]) && (want.empty() || wcsstr(m[i].szName, want.c_str()))) s += m[i].FmtValue.doubleValue;
-        return (ULONGLONG)s;
+        PDH_FMT_COUNTERVALUE_ITEM_W* m = nullptr; DWORD cnt = 0; double sum = 0;
+        if (!c || !PdhArray(c, m, cnt)) return 0;
+        bool filter = false;
+        if (!want.empty()) for (DWORD i = 0; i < cnt && !filter; i++) if (m[i].szName && NameHas(m[i].szName, want)) filter = true;
+        for (DWORD i = 0; i < cnt; i++)
+            if (m[i].szName && PdhValid(m[i]) && (!filter || NameHas(m[i].szName, want))) sum += m[i].FmtValue.doubleValue;
+        return (ULONGLONG)sum;
     };
     g_gDedUse = memSum(g_gcDed); g_gShrUse = memSum(g_gcShr);
     g_gDed.push((float)g_gDedUse); g_gShr.push((float)g_gShrUse);
@@ -1026,8 +1043,8 @@ static Row MakeRow(uint8_t kind, Proc* p) {
 static void BuildRows() {
     g_rows.clear();
     struct App { Proc* rep; std::vector<Proc*> procs; };
-    std::vector<App> apps;
-    std::unordered_map<std::wstring, int> appIdx;
+    static std::vector<App> apps; apps.clear();
+    static std::unordered_map<std::wstring, int> appIdx; appIdx.clear();
     for (auto& kv : g_procs) {
         Proc* p = kv.second.get();
         if (!p->hasWin) continue;
@@ -1035,7 +1052,7 @@ static void BuildRows() {
         if (r.second) apps.push_back({p, {}});
         else if (p->pid < apps[r.first->second].rep->pid) apps[r.first->second].rep = p;
     }
-    std::vector<Row> bg, win;
+    static std::vector<Row> bg, win; bg.clear(); win.clear();
     for (auto& kv : g_procs) {
         Proc* p = kv.second.get();
         auto it = appIdx.find(p->key);
@@ -1043,7 +1060,7 @@ static void BuildRows() {
         else if (p->isWin) win.push_back(MakeRow(2, p));
         else bg.push_back(MakeRow(2, p));
     }
-    std::vector<Row> appRows;
+    static std::vector<Row> appRows; appRows.clear();
     for (int i = 0; i < (int)apps.size(); i++) {
         App& a = apps[i];
         Row r = MakeRow(1, a.rep);
@@ -1120,9 +1137,24 @@ static void ApplyRows() {
     }
     g_selIdx = found;
     g_inRefresh = false;
-    InvalidateRect(g_list, nullptr, FALSE);
-    if (g_hdr) InvalidateRect(g_hdr, nullptr, FALSE);
-    RECT b = BotRect(); InvalidateRect(g_main, &b, FALSE);
+    // Only repaint what visibly changed. Values are shown rounded, so an idle system repaints almost nothing.
+    uint64_t hh = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { hh = (hh ^ v) * 1099511628211ull; };
+    mix(g_rows.size());
+    for (const Row& r : g_rows) {
+        mix((uint64_t)r.kind | ((uint64_t)r.group << 8) | ((uint64_t)r.count << 16) |
+            ((uint64_t)(r.hung ? 1 : 0) << 40) | ((uint64_t)(r.expanded ? 1 : 0) << 41));
+        mix(r.p ? r.p->pid : 0);
+        mix((uint64_t)(r.cpu * 10.0 + 0.5)); mix((r.mem * 10) >> 20);
+        mix((uint64_t)(r.disk * 10.0 + 0.5)); mix((uint64_t)(r.net * 10.0 + 0.5));
+    }
+    uint64_t hd = (uint64_t)g_sortCol * 2 + (g_sortAsc ? 1 : 0);
+    for (int i = 0; i < 4; i++) hd = hd * 1000003ull + (uint64_t)(g_hdrPct[i] * 4.0 + 0.5);
+    static uint64_t lastList = 0, lastHdr = 0; static bool lastEnd = false;
+    if (hh != lastList) { lastList = hh; InvalidateRect(g_list, nullptr, FALSE); }
+    if (g_hdr && hd != lastHdr) { lastHdr = hd; InvalidateRect(g_hdr, nullptr, FALSE); }
+    bool en = g_selIdx >= 0 && g_selIdx < (int)g_rows.size() && g_rows[g_selIdx].kind != 0;
+    if (en != lastEnd) { lastEnd = en; RECT b = BotRect(); InvalidateRect(g_main, &b, FALSE); }
 }
 static void Refresh() {
     Sample();
@@ -1273,6 +1305,9 @@ static HFONT MakeFont(int px, int weight) {
     return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
+static void ApplyChromeMetrics() {
+    g_menuH = g_summary ? 0 : S(24); g_tabH = g_summary ? 0 : S(28); g_bottomH = g_summary ? 0 : S(48);
+}
 static void RebuildGdi() {
     if (g_font) DeleteObject(g_font);
     if (g_fontB) DeleteObject(g_fontB);
@@ -1286,7 +1321,7 @@ static void RebuildGdi() {
     g_fontB = MakeFont(MulDiv(9, g_dpi, 72), FW_SEMIBOLD);
     g_fontPct = MakeFont(MulDiv(13, g_dpi, 72), FW_NORMAL);
     g_penChev = CreatePen(PS_SOLID, std::max(1, S(1)), C_DIM);
-    g_menuH = S(24); g_tabH = S(28); g_bottomH = S(48); g_hdrH = S(56); g_rowH = S(24); g_iconPx = S(16);
+    ApplyChromeMetrics(); g_hdrH = S(56); g_rowH = S(24); g_iconPx = S(16);
     if (g_list) {
         SendMessageW(g_list, WM_SETFONT, (WPARAM)g_font, TRUE);
         HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);      // controls row height only
@@ -1348,7 +1383,7 @@ static void ApplyColumnDefaults() {
 static void SetTab(int t) {
     g_tab = t;
     ShowWindow(g_list, t == 0 ? SW_SHOW : SW_HIDE);
-    if (t == 0) { Rebuild(); SetFocus(g_list); }
+    if (t == 0) { RefreshWindows(); Rebuild(); SetFocus(g_list); }
     else if (t == 1) PerfEnter();
     InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -1696,10 +1731,19 @@ static void PaintGpu(HDC dc, const Pane& p) {
     swprintf(b, 96, L"%ls/%ls", a1, a2); PBig(dc, p.x + S(260), y, L"Shared memory", b);
     int x2 = ListX(p);
     PRow(dc, x2, p.xr, y + S(52), L"Driver version:", ga.driver.empty() ? L"N/A" : ga.driver.c_str());
+    if (g_gInst == 0 && g_perfTicks > 2) {
+        RECT r = {p.x, y + S(110), p.xr, y + S(170)};
+        SelectObject(dc, g_font); SetTextColor(dc, RGB(230, 170, 90)); SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, L"The graphics driver isn't reporting any GPU engine data, so Windows can't measure GPU usage on this system. "
+                      L"Windows needs a WDDM 2.0 or newer driver for that.", -1, &r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    }
 }
 
 // ---- sidebar ----
-static int SideW() { return S(240); }
+static int SideW() {
+    if (!g_summary) return S(240);
+    RECT c; GetClientRect(g_main, &c); return c.right;
+}
 static int SideItemH() { return S(66); }
 struct SideView { wchar_t t[64], s1[64], s2[64]; COLORREF col; const Hist* h1; const Hist* h2; float vmax; };
 static void SideInfo(const SideItem& it, SideView& v) {
@@ -1760,6 +1804,7 @@ static void PaintPerf(HDC dc, const RECT& c) {
         RECT t3 = {S(98), ir.top + S(44), sw - S(6), ir.top + S(62)};
         Txt(dc, v.s2, t3, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_DIM, g_font);
     }
+    if (g_summary) return;                          // summary view = the sidebar only
     Pane p = {sw + S(20), c.right - S(20), c.top + S(10), c.bottom - S(8)};
     switch (g_perfKind) {
         case 0: PaintCpu(dc, p); break;
@@ -1778,13 +1823,38 @@ static bool PerfClick(POINT pt) {
     PerfInvalidate();
     return true;
 }
+static void ToggleSummary() {
+    if (!g_summary && g_tab != 1) return;
+    if (!g_summary) {
+        if (IsZoomed(g_main)) ShowWindow(g_main, SW_RESTORE);
+        GetWindowRect(g_main, &g_savedRc);
+        g_summary = true;
+        ApplyChromeMetrics(); ComputeChrome();
+        RECT r = {0, 0, S(270), std::max(1, (int)g_side.size()) * SideItemH()};
+        AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrW(g_main, GWL_STYLE), FALSE, 0, (UINT)g_dpi);
+        SetWindowPos(g_main, nullptr, g_savedRc.left, g_savedRc.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        g_summary = false;
+        ApplyChromeMetrics(); ComputeChrome();
+        SetWindowPos(g_main, nullptr, g_savedRc.left, g_savedRc.top, g_savedRc.right - g_savedRc.left,
+                     g_savedRc.bottom - g_savedRc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    Layout();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
 static void PerfContext(POINT pt) {
-    if (g_perfKind != 0 || pt.x < SideW() || pt.y < g_menuH + g_tabH) return;
-    HMENU m = CreatePopupMenu(), sub = CreatePopupMenu();
-    AppendMenuW(sub, MF_STRING | (g_cpuLogical ? 0 : MF_CHECKED), IDM_CPU_OVERALL, L"Overall utilization");
-    AppendMenuW(sub, MF_STRING | (g_cpuLogical ? MF_CHECKED : 0), IDM_CPU_LOGICAL, L"Logical processors");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Change graph to");
-    AppendMenuW(m, MF_STRING | (g_showKernel ? MF_CHECKED : 0), IDM_KERNEL, L"Show kernel times");
+    if (pt.y < g_menuH + g_tabH) return;
+    HMENU m = CreatePopupMenu();
+    if (!g_summary && g_perfKind == 0 && pt.x >= SideW()) {
+        HMENU sub = CreatePopupMenu();
+        AppendMenuW(sub, MF_STRING | (g_cpuLogical ? 0 : MF_CHECKED), IDM_CPU_OVERALL, L"Overall utilization");
+        AppendMenuW(sub, MF_STRING | (g_cpuLogical ? MF_CHECKED : 0), IDM_CPU_LOGICAL, L"Logical processors");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Change graph to");
+        AppendMenuW(m, MF_STRING | (g_showKernel ? MF_CHECKED : 0), IDM_KERNEL, L"Show kernel times");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(m, MF_STRING, IDM_SUMMARY, g_summary ? L"Restore full view" : L"Graph summary view");
+    if (g_summary) AppendMenuW(m, MF_STRING | (g_topmost ? MF_CHECKED : 0), IDM_TOP, L"Always on top");
     POINT s = pt; ClientToScreen(g_main, &s);
     int cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, s.x, s.y, 0, g_main, nullptr);
     DestroyMenu(m);
@@ -1901,6 +1971,7 @@ static void DoCommand(int id) {
         case IDM_CPU_OVERALL: g_cpuLogical = false; PerfInvalidate(); break;
         case IDM_CPU_LOGICAL: g_cpuLogical = true; PerfInvalidate(); break;
         case IDM_KERNEL: g_showKernel = !g_showKernel; PerfInvalidate(); break;
+        case IDM_SUMMARY: ToggleSummary(); break;
         case IDM_ENDTASK: EndSelectedTask(); break;
         case IDM_TOGGLE: ToggleRow(g_selIdx); break;
         case IDM_OPENLOC:
@@ -1946,6 +2017,8 @@ static void ShowMenuBar(int i) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, IDM_EXPANDALL, L"Expand all");
         AppendMenuW(m, MF_STRING, IDM_COLLAPSEALL, L"Collapse all");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | (g_tab == 1 ? 0 : MF_GRAYED), IDM_SUMMARY, L"Graph summary view");
     }
     POINT pt = {g_menuRc[i].left, g_menuRc[i].bottom}; ClientToScreen(g_main, &pt);
     g_menuOpen = i; RECT tr = TopRect(); InvalidateRect(g_main, &tr, FALSE); UpdateWindow(g_main);
@@ -2087,16 +2160,28 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) g_genericIcon = gi.iIcon;
 
             InitDisks();
-            StartEtw();
+            SetTimer(h, ID_TIMER_ETW, 60, nullptr);          // start network tracing after the window is up
             g_worker = std::thread(WorkerMain);
             Layout();
             Refresh();
             SetTimer(h, ID_TIMER, 400, nullptr);            // quick second sample so numbers appear fast
             return 0;
         }
-        case WM_SIZE: Layout(); InvalidateRect(h, nullptr, FALSE); return 0;
+        case WM_SIZE:
+            if (w == SIZE_MINIMIZED) { KillTimer(h, ID_TIMER); g_timerSuspended = true; return 0; }   // no wake-ups while minimized
+            if (g_timerSuspended) {
+                g_timerSuspended = false;
+                if (!g_paused) { Refresh(); SetTimer(h, ID_TIMER, g_interval, nullptr); }
+            }
+            Layout(); InvalidateRect(h, nullptr, FALSE); return 0;
+        case WM_LBUTTONDBLCLK: {
+            POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            RECT c; GetClientRect(h, &c);
+            if (g_tab == 1 && p.y >= g_menuH + g_tabH && p.y < c.bottom - g_bottomH) { ToggleSummary(); return 0; }
+            return WndProc(h, WM_LBUTTONDOWN, w, l);
+        }
         case WM_GETMINMAXINFO: {
-            MINMAXINFO* mm = (MINMAXINFO*)l; mm->ptMinTrackSize.x = S(520); mm->ptMinTrackSize.y = S(380); return 0;
+            MINMAXINFO* mm = (MINMAXINFO*)l; mm->ptMinTrackSize.x = g_summary ? S(200) : S(520); mm->ptMinTrackSize.y = g_summary ? S(100) : S(380); return 0;
         }
         case WM_DPICHANGED: {
             g_dpi = HIWORD(w);
@@ -2117,6 +2202,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case WM_SETFOCUS: if (g_tab == 0 && g_list) SetFocus(g_list); return 0;
         case WM_TIMER:
+            if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); return 0; }
             if (w == ID_TIMER) {
                 if (g_firstTick) { g_firstTick = false; if (!g_paused) SetTimer(h, ID_TIMER, g_interval, nullptr); }
                 if (!IsIconic(h)) Refresh();
@@ -2190,6 +2276,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int nShow) {
     g_inst = hi;
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);     // stay responsive when the system is busy
     typedef BOOL(WINAPI * FnDpi)(HANDLE);
     FnDpi setDpi = (FnDpi)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
     if (setDpi) setDpi((HANDLE)-4);                                    // per-monitor v2
@@ -2214,6 +2301,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int nShow) {
     if (icon == nullptr || icon == (HICON)1) icon = LoadIconW(nullptr, IDI_APPLICATION);
 
     WNDCLASSEXW wc{sizeof wc};
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.hIcon = icon; wc.hIconSm = icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = nullptr;
     wc.lpszClassName = L"TaskMgrDarkWnd";
