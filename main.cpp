@@ -12,6 +12,8 @@
 //    Memory  : private working set per process, % physical memory in use
 //    Disk    : per-process I/O byte deltas (read+write transfer counts),
 //              total "active time" from IOCTL_DISK_PERFORMANCE (idle time)
+//    Performance tab: CPU / Memory / Disk / Network / GPU graphs (60 s history), data only
+//              gathered while that tab is open (GPU via PDH "GPU Engine" counters + DXGI)
 //    Network : per-process via ETW (NT Kernel Logger, TCP/UDP send/recv) -
 //              needs administrator rights; total utilisation from GetIfTable2
 //
@@ -37,6 +39,11 @@
 #include <uxtheme.h>
 #include <winioctl.h>
 #include <winver.h>
+#include <powrprof.h>
+#include <psapi.h>
+#include <dxgi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #include <wmistr.h>
 #include <evntrace.h>
 #include <evntcons.h>
@@ -47,6 +54,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cwchar>
+#include <cwctype>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -66,6 +75,11 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "powrprof.lib")
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "pdh.lib")
+#pragma comment(lib, "ws2_32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(linker, "/MANIFESTUAC:\"level='highestAvailable' uiAccess='false'\"")
 
@@ -122,7 +136,8 @@ enum {
     IDM_RUN = 100, IDM_EXIT, IDM_TOP, IDM_REFRESH,
     IDM_SPEED_HIGH, IDM_SPEED_NORMAL, IDM_SPEED_LOW, IDM_SPEED_PAUSED,
     IDM_EXPANDALL, IDM_COLLAPSEALL,
-    IDM_ENDTASK, IDM_TOGGLE, IDM_OPENLOC, IDM_SEARCH, IDM_PROPS
+    IDM_ENDTASK, IDM_TOGGLE, IDM_OPENLOC, IDM_SEARCH, IDM_PROPS,
+    IDM_CPU_OVERALL, IDM_CPU_LOGICAL, IDM_KERNEL
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
@@ -131,7 +146,7 @@ static HWND g_main, g_list, g_hdr;
 static int  g_dpi = 96;
 static inline int S(int v) { return MulDiv(v, g_dpi, 96); }
 
-static HFONT g_font, g_fontB, g_fontPct;
+static HFONT g_font, g_fontB, g_fontPct, g_fontTitle, g_fontNum;
 static HPEN  g_penChev;
 static HIMAGELIST g_sysIL;
 static int g_genericIcon = 0, g_iconPx = 16;
@@ -376,12 +391,60 @@ static void StopEtw() {
 }
 
 // ---------------------------------------------------------- system totals ----
+// ---- history + per-device data for the Performance tab (collected cheaply on every sample) ----
+struct Hist {                      // ring buffer of the last 240 samples
+    enum { N = 240 };
+    float v[N]; int head = 0, cnt = 0;
+    void push(float x) { v[head] = x; head = (head + 1) % N; if (cnt < N) cnt++; }
+    float at(int back) const { return v[(head - 1 - back + 2 * N) % N]; }   // 0 = newest
+};
+struct DiskInfo {
+    int num = 0; bool hasPrev = false; DISK_PERFORMANCE prev{};
+    double activePct = 0, respMs = 0, rdBps = 0, wrBps = 0;
+    Hist active, rd, wr;
+    std::wstring name, model, letters, type;
+    ULONGLONG capacity = 0, formatted = 0; bool sys = false, pagefile = false;
+};
+struct NetIf {
+    ULONG64 luid = 0, speed = 0, prevIn = 0, prevOut = 0;
+    bool hasPrev = false, seen = false; ULONG type = 0;
+    std::wstring alias, desc, ipv4, ipv6;
+    double sendBps = 0, recvBps = 0; Hist send, recv;
+};
+static std::vector<DiskInfo> g_disks;
+static std::vector<NetIf> g_nifs;
+static Hist g_hCpu, g_hKernel, g_hMem;
+static double g_kernelPct = 0;
+
+struct SPPI { LARGE_INTEGER Idle, Kernel, User, Dpc, Interrupt; ULONG IntCount; };   // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
+static std::vector<SPPI> g_coreCur, g_corePrev;
+static std::vector<Hist> g_coreHist;
+static bool g_corePrevValid = false;
+static void SampleCores() {
+    if (g_coreCur.empty()) { g_coreCur.resize(g_nCpu); g_corePrev.resize(g_nCpu); g_coreHist.resize(g_nCpu); }
+    ULONG ret = 0;
+    if (g_NtQSI(8 /*SystemProcessorPerformanceInformation*/, g_coreCur.data(), (ULONG)(g_coreCur.size() * sizeof(SPPI)), &ret) < 0) return;
+    if (g_corePrevValid) {
+        for (size_t i = 0; i < g_coreCur.size(); i++) {
+            double dk = (double)(g_coreCur[i].Kernel.QuadPart - g_corePrev[i].Kernel.QuadPart) +
+                        (double)(g_coreCur[i].User.QuadPart - g_corePrev[i].User.QuadPart);
+            double di = (double)(g_coreCur[i].Idle.QuadPart - g_corePrev[i].Idle.QuadPart);
+            float u = dk > 0 ? (float)(100.0 * (1.0 - di / dk)) : 0.f;
+            g_coreHist[i].push(std::min(100.f, std::max(0.f, u)));
+        }
+    }
+    g_corePrev = g_coreCur; g_corePrevValid = true;
+}
+
 static HANDLE g_disk[16]; static int g_nDisk = 0; static LONGLONG g_dq[16], g_di[16];
 static void InitDisks() {
     for (int i = 0; i < 16; i++) {
         wchar_t n[64]; swprintf(n, 64, L"\\\\.\\PhysicalDrive%d", i);
         HANDLE h = CreateFileW(n, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) { g_disk[g_nDisk] = h; g_dq[g_nDisk] = 0; g_di[g_nDisk] = 0; g_nDisk++; }
+        if (h != INVALID_HANDLE_VALUE) {
+            g_disk[g_nDisk] = h; g_dq[g_nDisk] = 0; g_di[g_nDisk] = 0; g_nDisk++;
+            g_disks.emplace_back(); g_disks.back().num = i;
+        }
     }
 }
 static double SampleDisk() {
@@ -389,33 +452,56 @@ static double SampleDisk() {
     for (int i = 0; i < g_nDisk; i++) {
         DISK_PERFORMANCE dp; DWORD br = 0;
         if (!DeviceIoControl(g_disk[i], IOCTL_DISK_PERFORMANCE, nullptr, 0, &dp, sizeof dp, &br, nullptr)) continue;
-        LONGLONG q = dp.QueryTime.QuadPart, idle = dp.IdleTime.QuadPart;
-        if (g_dq[i]) {
-            double dq = (double)(q - g_dq[i]), di = (double)(idle - g_di[i]);
-            if (dq > 0) best = std::max(best, 100.0 * (1.0 - di / dq));
+        DiskInfo& d = g_disks[i];
+        if (d.hasPrev) {
+            double dq = (double)(dp.QueryTime.QuadPart - d.prev.QueryTime.QuadPart);
+            if (dq > 0) {
+                double di = (double)(dp.IdleTime.QuadPart - d.prev.IdleTime.QuadPart);
+                double secs = dq / 1e7;
+                d.activePct = std::min(100.0, std::max(0.0, 100.0 * (1.0 - di / dq)));
+                d.rdBps = (double)(dp.BytesRead.QuadPart - d.prev.BytesRead.QuadPart) / secs;
+                d.wrBps = (double)(dp.BytesWritten.QuadPart - d.prev.BytesWritten.QuadPart) / secs;
+                double ops = (double)(dp.ReadCount - d.prev.ReadCount) + (double)(dp.WriteCount - d.prev.WriteCount);
+                double busy = (double)(dp.ReadTime.QuadPart - d.prev.ReadTime.QuadPart) +
+                              (double)(dp.WriteTime.QuadPart - d.prev.WriteTime.QuadPart);
+                d.respMs = ops > 0 ? busy / ops / 1e4 : 0;
+                d.active.push((float)d.activePct); d.rd.push((float)d.rdBps); d.wr.push((float)d.wrBps);
+            }
         }
-        g_dq[i] = q; g_di[i] = idle;
+        d.prev = dp; d.hasPrev = true;
+        best = std::max(best, d.activePct);
     }
     return std::min(100.0, std::max(0.0, best));
 }
-static std::unordered_map<ULONG64, ULONG64> g_ifPrev;
 static double SampleNetUtil(double dt) {
     PMIB_IF_TABLE2 t = nullptr;
     if (GetIfTable2(&t) != NO_ERROR || !t) return 0;
     double best = 0;
+    for (auto& n : g_nifs) n.seen = false;
     for (ULONG i = 0; i < t->NumEntries; i++) {
         const MIB_IF_ROW2& r = t->Table[i];
         if (r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.OperStatus != IfOperStatusUp ||
             r.InterfaceAndOperStatusFlags.FilterInterface || !r.InterfaceAndOperStatusFlags.HardwareInterface) continue;
-        ULONG64 bytes = r.InOctets + r.OutOctets, key = r.InterfaceLuid.Value;
-        auto it = g_ifPrev.find(key);
-        if (it != g_ifPrev.end() && bytes >= it->second && r.ReceiveLinkSpeed > 0 && r.ReceiveLinkSpeed != (ULONG64)-1) {
-            double bps = (double)(bytes - it->second) * 8.0 / dt;
-            best = std::max(best, bps / (double)r.ReceiveLinkSpeed * 100.0);
+        NetIf* n = nullptr;
+        for (auto& x : g_nifs) if (x.luid == r.InterfaceLuid.Value) { n = &x; break; }
+        if (!n) {
+            g_nifs.emplace_back();
+            n = &g_nifs.back();
+            n->luid = r.InterfaceLuid.Value; n->type = r.Type;
+            n->alias = r.Alias; n->desc = r.Description;
         }
-        g_ifPrev[key] = bytes;
+        n->seen = true;
+        n->speed = (r.ReceiveLinkSpeed == (ULONG64)-1) ? 0 : r.ReceiveLinkSpeed;
+        if (n->hasPrev && r.InOctets >= n->prevIn && r.OutOctets >= n->prevOut) {
+            n->recvBps = (double)(r.InOctets - n->prevIn) * 8.0 / dt;
+            n->sendBps = (double)(r.OutOctets - n->prevOut) * 8.0 / dt;
+            if (n->speed > 0) best = std::max(best, (n->recvBps + n->sendBps) / (double)n->speed * 100.0);
+            n->recv.push((float)n->recvBps); n->send.push((float)n->sendBps);
+        }
+        n->prevIn = r.InOctets; n->prevOut = r.OutOctets; n->hasPrev = true;
     }
     FreeMibTable(t);
+    for (size_t i = g_nifs.size(); i-- > 0;) if (!g_nifs[i].seen) g_nifs.erase(g_nifs.begin() + i);
     return std::min(100.0, best);
 }
 static ULONGLONG FT(const FILETIME& f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
@@ -538,6 +624,7 @@ static void Sample() {
         if (g_pK || g_pU) {
             double tot = (double)((K - g_pK) + (U - g_pU)), idle = (double)(I - g_pI);
             g_cpuTotal = tot > 0 ? std::min(100.0, std::max(0.0, 100.0 * (1.0 - idle / tot))) : 0;
+            g_kernelPct = tot > 0 ? std::min(100.0, std::max(0.0, 100.0 * ((double)(K - g_pK) - idle) / tot)) : 0;
         }
         g_pI = I; g_pK = K; g_pU = U;
     }
@@ -546,12 +633,373 @@ static void Sample() {
     g_diskPct = SampleDisk();
     g_netPct = SampleNetUtil(dt);
 
+    g_hCpu.push((float)g_cpuTotal); g_hKernel.push((float)g_kernelPct); g_hMem.push((float)g_memPct);
+    SampleCores();
+
     g_hdrPct[0] = g_cpuTotal; g_hdrPct[1] = g_memPct; g_hdrPct[2] = g_diskPct; g_hdrPct[3] = g_netPct;
     for (int i = 0; i < 4; i++) {
         g_hdrT[i] = THdr(g_hdrPct[i]);
         swprintf(g_hdrTxt[i], 16, L"%d%%", (int)(g_hdrPct[i] + 0.5));
     }
 }
+
+// =============================================================================
+//  PERFORMANCE TAB - hardware info + live data
+//  Only gathered while the tab is visible (except the cheap CPU/mem/disk/net
+//  history above), so the Processes tab pays nothing for it.
+// =============================================================================
+static const COLORREF P_CPU  = RGB(36, 146, 208);
+static const COLORREF P_MEM  = RGB(170, 70, 215);
+static const COLORREF P_DISK = RGB(90, 190, 40);
+static const COLORREF P_NET  = RGB(214, 125, 45);
+static const COLORREF P_GPU  = RGB(65, 125, 255);     // GPU / 3D graph line: blue
+
+struct SideItem { int kind, idx; };                   // kind: 0 cpu, 1 memory, 2 disk, 3 network, 4 gpu
+static std::vector<SideItem> g_side;
+static int g_perfKind = 0, g_perfIdx = 0;
+static bool g_perfInit = false, g_cpuLogical = false, g_showKernel = true;
+static unsigned g_perfTicks = 0;
+
+struct CpuInfo {
+    std::wstring name; int sockets = 0, cores = 0, logical = 0;
+    ULONGLONG l1 = 0, l2 = 0, l3 = 0; bool virt = false; DWORD baseMhz = 0, curMhz = 0;
+};
+static CpuInfo g_cpu;
+struct MemLive { ULONGLONG total = 0, avail = 0, commit = 0, commitLimit = 0, cached = 0, paged = 0, nonpaged = 0, reserved = 0; };
+static MemLive g_ml;
+static std::wstring g_memSpeed, g_memSlots, g_memForm;
+static ULONGLONG g_installedMem = 0;
+static ULONG g_procCount = 0, g_thrCount = 0, g_hndCount = 0;
+static wchar_t g_uptime[48];
+
+static std::wstring Trim(std::wstring s) {
+    size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
+    return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1);
+}
+
+static void LoadCpuInfo() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t b[128] = {0}; DWORD sz = sizeof(b) - 2, ty = 0;
+        if (RegQueryValueExW(k, L"ProcessorNameString", nullptr, &ty, (BYTE*)b, &sz) == ERROR_SUCCESS) g_cpu.name = Trim(b);
+        RegCloseKey(k);
+    }
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+    if (len) {
+        std::vector<BYTE> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len)) {
+            for (BYTE* p = buf.data(); p < buf.data() + len;) {
+                auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)p;
+                if (e->Relationship == RelationProcessorPackage) g_cpu.sockets++;
+                else if (e->Relationship == RelationProcessorCore) {
+                    g_cpu.cores++;
+                    for (WORD g = 0; g < e->Processor.GroupCount; g++)
+                        for (KAFFINITY m = e->Processor.GroupMask[g].Mask; m; m &= m - 1) g_cpu.logical++;
+                } else if (e->Relationship == RelationCache) {
+                    if (e->Cache.Level == 1) g_cpu.l1 += e->Cache.CacheSize;
+                    else if (e->Cache.Level == 2) g_cpu.l2 += e->Cache.CacheSize;
+                    else if (e->Cache.Level == 3) g_cpu.l3 += e->Cache.CacheSize;
+                }
+                p += e->Size;
+            }
+        }
+    }
+    if (g_cpu.sockets == 0) g_cpu.sockets = 1;
+    if (g_cpu.logical == 0) g_cpu.logical = g_nCpu;
+    if (g_cpu.cores == 0) g_cpu.cores = g_cpu.logical;
+#ifndef PF_VIRT_FIRMWARE_ENABLED
+#define PF_VIRT_FIRMWARE_ENABLED 21
+#endif
+    g_cpu.virt = IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != 0;
+}
+
+static void LoadSmbios() {   // memory speed / slots / form factor from the SMBIOS type-17 records
+    UINT sz = GetSystemFirmwareTable(0x52534D42, 0, nullptr, 0);
+    if (sz < 8) return;
+    std::vector<BYTE> b(sz);
+    if (GetSystemFirmwareTable(0x52534D42, 0, b.data(), sz) != sz) return;
+    DWORD len = *(const DWORD*)(b.data() + 4);
+    const BYTE* p = b.data() + 8;
+    const BYTE* end = p + std::min<size_t>(len, sz - 8);
+    int slots = 0, used = 0; unsigned speed = 0, form = 0;
+    while (p + 4 <= end) {
+        BYTE type = p[0], l = p[1];
+        if (type == 127 || l < 4) break;
+        if (type == 17 && l >= 0x15 && p + l <= end) {
+            slots++;
+            WORD size = *(const WORD*)(p + 0x0C);
+            if (size != 0) {
+                used++; form = p[0x0E];
+                unsigned sp = l >= 0x17 ? *(const WORD*)(p + 0x15) : 0;
+                unsigned cs = l >= 0x22 ? *(const WORD*)(p + 0x20) : 0;
+                unsigned s = cs ? cs : sp;
+                if (s > speed) speed = s;
+            }
+        }
+        const BYTE* q = p + l;
+        while (q + 1 < end && !(q[0] == 0 && q[1] == 0)) q++;
+        p = q + 2;
+    }
+    wchar_t t[64];
+    if (speed) { swprintf(t, 64, L"%u MHz", speed); g_memSpeed = t; }
+    if (slots) { swprintf(t, 64, L"%d of %d", used, slots); g_memSlots = t; }
+    static const wchar_t* kForm[] = {L"", L"Other", L"Unknown", L"SIMM", L"SIP", L"Chip", L"DIP", L"ZIP", L"Proprietary card",
+                                     L"DIMM", L"TSOP", L"Row of chips", L"RIMM", L"SODIMM", L"SRIMM", L"FB-DIMM"};
+    if (form > 0 && form < sizeof(kForm) / sizeof(kForm[0])) g_memForm = kForm[form];
+}
+
+static BOOL CALLBACK PageFileCb(LPVOID ctx, PENUM_PAGE_FILE_INFORMATION, LPCWSTR name) {
+    const wchar_t* c = wcschr(name, L':');
+    if (c && c > name) ((std::wstring*)ctx)->push_back((wchar_t)towupper(c[-1]));
+    return TRUE;
+}
+static std::wstring AnsiToW(const char* s) {
+    if (!s || !*s) return L"";
+    int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+    if (n > 1) MultiByteToWideChar(CP_ACP, 0, s, -1, &w[0], n);
+    return w;
+}
+static void LoadDisks() {
+    std::wstring pf; EnumPageFilesW(PageFileCb, &pf);
+    DWORD drives = GetLogicalDrives();
+    wchar_t sysL = (wchar_t)towupper(g_sysDir.empty() ? L'C' : g_sysDir[0]);
+    for (size_t di = 0; di < g_disks.size(); di++) {
+        DiskInfo& d = g_disks[di];
+        for (int li = 0; li < 26; li++) {
+            if (!(drives & (1u << li))) continue;
+            wchar_t L = (wchar_t)(L'A' + li);
+            wchar_t vol[8] = {L'\\', L'\\', L'.', L'\\', L, L':', 0};
+            HANDLE h = CreateFileW(vol, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            STORAGE_DEVICE_NUMBER sdn{}; DWORD br = 0;
+            bool match = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof sdn, &br, nullptr) &&
+                         sdn.DeviceType == FILE_DEVICE_DISK && (int)sdn.DeviceNumber == d.num;
+            CloseHandle(h);
+            if (!match) continue;
+            if (!d.letters.empty()) d.letters += L" ";
+            d.letters += std::wstring(1, L) + L":";
+            wchar_t root[4] = {L, L':', L'\\', 0}; ULARGE_INTEGER tot{};
+            if (GetDiskFreeSpaceExW(root, nullptr, &tot, nullptr)) d.formatted += tot.QuadPart;
+            if (L == sysL) d.sys = true;
+            if (pf.find(L) != std::wstring::npos) d.pagefile = true;
+        }
+        wchar_t nm[96];
+        if (d.letters.empty()) swprintf(nm, 96, L"Disk %d", d.num);
+        else swprintf(nm, 96, L"Disk %d (%ls)", d.num, d.letters.c_str());
+        d.name = nm;
+
+        HANDLE h = g_disk[di]; DWORD br = 0;
+        alignas(8) BYTE gb[512];
+        if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0, gb, sizeof gb, &br, nullptr))
+            d.capacity = (ULONGLONG)((DISK_GEOMETRY_EX*)gb)->DiskSize.QuadPart;
+        STORAGE_PROPERTY_QUERY q{}; q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+        alignas(8) BYTE out[1024]; bool removable = false;
+        if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, out, sizeof out, &br, nullptr)) {
+            auto* sd = (STORAGE_DEVICE_DESCRIPTOR*)out;
+            removable = sd->RemovableMedia != 0;
+            std::wstring v = sd->VendorIdOffset ? AnsiToW((const char*)out + sd->VendorIdOffset) : L"";
+            std::wstring p = sd->ProductIdOffset ? AnsiToW((const char*)out + sd->ProductIdOffset) : L"";
+            d.model = Trim(Trim(v) + L" " + Trim(p));
+        }
+        d.type = removable ? L"Removable" : L"Unknown";
+        STORAGE_PROPERTY_QUERY q2{}; q2.PropertyId = StorageDeviceSeekPenaltyProperty; q2.QueryType = PropertyStandardQuery;
+        DEVICE_SEEK_PENALTY_DESCRIPTOR sp{};
+        if (!removable && DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q2, sizeof q2, &sp, sizeof sp, &br, nullptr))
+            d.type = sp.IncursSeekPenalty ? L"HDD" : L"SSD";
+        if (d.model.empty()) d.model = d.name;
+    }
+}
+
+// ---- network addresses (refreshed every few seconds while the tab is open) ----
+static void UpdateIps() {
+    ULONG sz = 0;
+    GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &sz);
+    if (!sz) return;
+    std::vector<BYTE> buf(sz);
+    auto* aa = (IP_ADAPTER_ADDRESSES*)buf.data();
+    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, aa, &sz) != NO_ERROR) return;
+    for (auto& n : g_nifs) {
+        n.ipv4.clear(); n.ipv6.clear();
+        for (auto* a = aa; a; a = a->Next) {
+            if (a->Luid.Value != n.luid) continue;
+            for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+                wchar_t s[64] = {0};
+                if (u->Address.lpSockaddr->sa_family == AF_INET) {
+                    InetNtopW(AF_INET, &((sockaddr_in*)u->Address.lpSockaddr)->sin_addr, s, 64);
+                    if (n.ipv4.empty()) n.ipv4 = s;
+                } else if (u->Address.lpSockaddr->sa_family == AF_INET6) {
+                    InetNtopW(AF_INET6, &((sockaddr_in6*)u->Address.lpSockaddr)->sin6_addr, s, 64);
+                    if (n.ipv6.empty()) n.ipv6 = s;
+                }
+            }
+        }
+    }
+}
+
+// ---- GPU: adapter list from DXGI, utilisation + memory from the "GPU Engine" PDH counters ----
+struct GpuAdapter { std::wstring name, driver, luidKey; ULONGLONG ded = 0, shared = 0; };
+static std::vector<GpuAdapter> g_gpus;
+enum { GE_3D, GE_COPY, GE_DEC, GE_ENC, GE_PROC, GE_N };
+static Hist g_gEng[GE_N], g_gDed, g_gShr;
+static double g_gNow[GE_N], g_gUtil = 0;
+static ULONGLONG g_gDedUse = 0, g_gShrUse = 0;
+static bool g_gpuTried = false, g_gpuOk = false, g_gSawProc = false;
+static PDH_HQUERY g_gQ = nullptr;
+static PDH_HCOUNTER g_gcEng = nullptr, g_gcDed = nullptr, g_gcShr = nullptr;
+static std::vector<BYTE> g_pdhBuf;
+
+static void LoadGpus() {
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return;
+    for (UINT i = 0;; i++) {
+        IDXGIAdapter1* a = nullptr;
+        if (f->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND || !a) break;
+        DXGI_ADAPTER_DESC1 d;
+        if (SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            GpuAdapter g;
+            g.name = Trim(d.Description); g.ded = d.DedicatedVideoMemory; g.shared = d.SharedSystemMemory;
+            wchar_t k[48]; swprintf(k, 48, L"luid_0x%08X_0x%08X", (unsigned)d.AdapterLuid.HighPart, (unsigned)d.AdapterLuid.LowPart);
+            g.luidKey = k;
+            LARGE_INTEGER ver{};
+            if (SUCCEEDED(a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &ver))) {
+                wchar_t v[48];
+                swprintf(v, 48, L"%u.%u.%u.%u", (unsigned)HIWORD(ver.HighPart), (unsigned)LOWORD(ver.HighPart),
+                         (unsigned)HIWORD(ver.LowPart), (unsigned)LOWORD(ver.LowPart));
+                g.driver = v;
+            }
+            g_gpus.push_back(g);
+        }
+        a->Release();
+    }
+    f->Release();
+}
+static void GpuInit() {
+    if (g_gpuTried) return;
+    g_gpuTried = true;
+    if (PdhOpenQueryW(nullptr, 0, &g_gQ) != ERROR_SUCCESS) { g_gQ = nullptr; return; }
+    if (PdhAddEnglishCounterW(g_gQ, L"\\GPU Engine(*)\\Utilization Percentage", 0, &g_gcEng) != ERROR_SUCCESS) {
+        PdhCloseQuery(g_gQ); g_gQ = nullptr; return;
+    }
+    if (PdhAddEnglishCounterW(g_gQ, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &g_gcDed) != ERROR_SUCCESS) g_gcDed = nullptr;
+    if (PdhAddEnglishCounterW(g_gQ, L"\\GPU Adapter Memory(*)\\Shared Usage", 0, &g_gcShr) != ERROR_SUCCESS) g_gcShr = nullptr;
+    PdhCollectQueryData(g_gQ);
+    g_gpuOk = true;
+}
+static bool PdhArray(PDH_HCOUNTER c, PDH_FMT_COUNTERVALUE_ITEM_W*& items, DWORD& n) {
+    DWORD sz = 0; n = 0; items = nullptr;
+    PDH_STATUS st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &sz, &n, nullptr);
+    if (st != (PDH_STATUS)PDH_MORE_DATA) return false;
+    g_pdhBuf.resize(sz);
+    items = (PDH_FMT_COUNTERVALUE_ITEM_W*)g_pdhBuf.data();
+    st = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &sz, &n, items);
+    return st == ERROR_SUCCESS;
+}
+static bool PdhValid(const PDH_FMT_COUNTERVALUE_ITEM_W& it) {
+    return it.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || it.FmtValue.CStatus == PDH_CSTATUS_NEW_DATA;
+}
+static void GpuSample() {
+    if (!g_gpuOk || PdhCollectQueryData(g_gQ) != ERROR_SUCCESS) return;
+    const std::wstring want = g_gpus.empty() ? std::wstring() : g_gpus[0].luidKey;
+    PDH_FMT_COUNTERVALUE_ITEM_W* it = nullptr; DWORD n = 0;
+    if (PdhArray(g_gcEng, it, n)) {
+        struct E { int type; double sum; };
+        static std::unordered_map<std::wstring, E> eng;
+        eng.clear();
+        for (DWORD i = 0; i < n; i++) {
+            const wchar_t* nm = it[i].szName;
+            if (!nm || !PdhValid(it[i])) continue;
+            if (!want.empty() && !wcsstr(nm, want.c_str())) continue;
+            const wchar_t* e = wcsstr(nm, L"_eng_");
+            const wchar_t* t = wcsstr(nm, L"_engtype_");
+            if (!e || !t || t < e + 5) continue;
+            int type = -1; const wchar_t* ty = t + 9;
+            if (!wcscmp(ty, L"3D")) type = GE_3D;
+            else if (!wcscmp(ty, L"Copy")) type = GE_COPY;
+            else if (!wcscmp(ty, L"VideoDecode")) type = GE_DEC;
+            else if (!wcscmp(ty, L"VideoEncode")) type = GE_ENC;
+            else if (!wcscmp(ty, L"VideoProcessing")) type = GE_PROC;
+            if (type < 0) continue;
+            if (type == GE_PROC) g_gSawProc = true;
+            E& x = eng[std::wstring(e + 5, t)];
+            x.type = type; x.sum += it[i].FmtValue.doubleValue;
+        }
+        double mx[GE_N] = {0, 0, 0, 0, 0};
+        for (auto& kv : eng) mx[kv.second.type] = std::max(mx[kv.second.type], kv.second.sum);
+        g_gUtil = 0;
+        for (int i = 0; i < GE_N; i++) {
+            g_gNow[i] = std::min(100.0, mx[i]);
+            g_gEng[i].push((float)g_gNow[i]);
+            g_gUtil = std::max(g_gUtil, g_gNow[i]);
+        }
+    }
+    auto memSum = [&](PDH_HCOUNTER c) -> ULONGLONG {
+        PDH_FMT_COUNTERVALUE_ITEM_W* m = nullptr; DWORD cnt = 0; double s = 0;
+        if (c && PdhArray(c, m, cnt))
+            for (DWORD i = 0; i < cnt; i++)
+                if (m[i].szName && PdhValid(m[i]) && (want.empty() || wcsstr(m[i].szName, want.c_str()))) s += m[i].FmtValue.doubleValue;
+        return (ULONGLONG)s;
+    };
+    g_gDedUse = memSum(g_gcDed); g_gShrUse = memSum(g_gcShr);
+    g_gDed.push((float)g_gDedUse); g_gShr.push((float)g_gShrUse);
+}
+
+static void BuildSide() {
+    g_side.clear();
+    g_side.push_back({0, 0});
+    g_side.push_back({1, 0});
+    for (int i = 0; i < (int)g_disks.size(); i++) g_side.push_back({2, i});
+    for (int i = 0; i < (int)g_nifs.size(); i++) g_side.push_back({3, i});
+    if (!g_gpus.empty()) g_side.push_back({4, 0});
+    bool found = false;
+    for (auto& s : g_side) if (s.kind == g_perfKind && s.idx == g_perfIdx) found = true;
+    if (!found) { g_perfKind = 0; g_perfIdx = 0; }
+}
+static void PerfLive() {
+    struct PPI { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };   // PROCESSOR_POWER_INFORMATION
+    std::vector<PPI> ppi(g_nCpu);
+    if (CallNtPowerInformation(ProcessorInformation, nullptr, 0, ppi.data(), (ULONG)(ppi.size() * sizeof(PPI))) == 0) {
+        ULONGLONG s = 0; for (auto& p : ppi) s += p.CurrentMhz;
+        g_cpu.curMhz = (DWORD)(s / ppi.size()); g_cpu.baseMhz = ppi[0].MaxMhz;
+    }
+    PERFORMANCE_INFORMATION pi{}; pi.cb = sizeof pi;
+    if (GetPerformanceInfo(&pi, sizeof pi)) {
+        ULONGLONG ps = pi.PageSize;
+        g_ml.total = pi.PhysicalTotal * ps; g_ml.avail = pi.PhysicalAvailable * ps;
+        g_ml.commit = pi.CommitTotal * ps; g_ml.commitLimit = pi.CommitLimit * ps;
+        g_ml.cached = pi.SystemCache * ps; g_ml.paged = pi.KernelPaged * ps; g_ml.nonpaged = pi.KernelNonpaged * ps;
+        g_procCount = pi.ProcessCount; g_thrCount = pi.ThreadCount; g_hndCount = pi.HandleCount;
+        g_ml.reserved = g_installedMem > g_ml.total ? g_installedMem - g_ml.total : 0;
+    }
+    ULONGLONG sec = GetTickCount64() / 1000;
+    swprintf(g_uptime, 48, L"%llu:%02llu:%02llu:%02llu", sec / 86400, (sec / 3600) % 24, (sec / 60) % 60, sec % 60);
+    if (g_perfTicks % 10 == 0) UpdateIps();
+    GpuSample();
+    BuildSide();
+}
+static void PerfEnter() {
+    if (!g_perfInit) {
+        g_perfInit = true;
+        LoadCpuInfo(); LoadSmbios(); LoadDisks(); LoadGpus();
+        ULONGLONG kb = 0;
+        if (GetPhysicallyInstalledSystemMemory(&kb)) g_installedMem = kb * 1024;
+    }
+    if (!g_gpus.empty()) GpuInit();
+    PerfLive();
+}
+static void PerfInvalidate() {
+    if (!g_main) return;
+    RECT c; GetClientRect(g_main, &c);
+    RECT r = {0, g_menuH + g_tabH, c.right, c.bottom - g_bottomH};
+    InvalidateRect(g_main, &r, FALSE);
+}
+static void PerfTick() {
+    g_perfTicks++;
+    PerfLive();
+    PerfInvalidate();
+}
+static void PerfShutdown() { if (g_gQ) { PdhCloseQuery(g_gQ); g_gQ = nullptr; } }
 
 // ----------------------------------------------------------- row building ----
 static bool RowLess(const Row& a, const Row& b) {
@@ -676,7 +1124,11 @@ static void ApplyRows() {
     if (g_hdr) InvalidateRect(g_hdr, nullptr, FALSE);
     RECT b = BotRect(); InvalidateRect(g_main, &b, FALSE);
 }
-static void Refresh() { Sample(); BuildRows(); ApplyRows(); }
+static void Refresh() {
+    Sample();
+    if (g_tab == 0) { BuildRows(); ApplyRows(); }          // hidden tabs cost nothing
+    else if (g_tab == 1) PerfTick();
+}
 static void Rebuild() { BuildRows(); ApplyRows(); }
 
 // ------------------------------------------------------------------- text ----
@@ -825,7 +1277,11 @@ static void RebuildGdi() {
     if (g_font) DeleteObject(g_font);
     if (g_fontB) DeleteObject(g_fontB);
     if (g_fontPct) DeleteObject(g_fontPct);
+    if (g_fontTitle) DeleteObject(g_fontTitle);
+    if (g_fontNum) DeleteObject(g_fontNum);
     if (g_penChev) DeleteObject(g_penChev);
+    g_fontTitle = MakeFont(MulDiv(17, g_dpi, 72), FW_NORMAL);
+    g_fontNum = MakeFont(MulDiv(15, g_dpi, 72), FW_NORMAL);
     g_font = MakeFont(MulDiv(9, g_dpi, 72), FW_NORMAL);
     g_fontB = MakeFont(MulDiv(9, g_dpi, 72), FW_SEMIBOLD);
     g_fontPct = MakeFont(MulDiv(13, g_dpi, 72), FW_NORMAL);
@@ -892,8 +1348,9 @@ static void ApplyColumnDefaults() {
 static void SetTab(int t) {
     g_tab = t;
     ShowWindow(g_list, t == 0 ? SW_SHOW : SW_HIDE);
+    if (t == 0) { Rebuild(); SetFocus(g_list); }
+    else if (t == 1) PerfEnter();
     InvalidateRect(g_main, nullptr, FALSE);
-    if (t == 0) SetFocus(g_list);
 }
 static void SetSimple(bool s) {
     if (s == g_simple) return;
@@ -938,6 +1395,402 @@ static void DrawButton(HDC dc, RECT r, const wchar_t* text, bool enabled, bool h
         Txt(dc, text, tr, DT_VCENTER | DT_LEFT, fg, g_font);
     } else Txt(dc, text, tr, DT_VCENTER | DT_CENTER, fg, g_font);
 }
+// =============================================================================
+//  PERFORMANCE TAB - drawing
+// =============================================================================
+static void DoCommand(int id);
+
+static COLORREF Blend(COLORREF a, COLORREF b, float t) {
+    return RGB((int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t),
+               (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t),
+               (int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t));
+}
+static const COLORREF G_BG = RGB(20, 20, 20), G_GRID = RGB(40, 40, 40);
+
+struct Series { const Hist* h; COLORREF line, fill; bool dashed, doFill; };
+
+static int VisSamples() { return std::max(10, 60000 / (int)g_interval); }      // 60 seconds of samples
+static float HistMax(const Hist& h) {
+    float m = 0; int n = std::min(h.cnt, VisSamples());
+    for (int i = 0; i < n; i++) m = std::max(m, h.at(i));
+    return m;
+}
+static float NiceMax(float v, float minv) {            // 1/2/5 x 10^n ceiling, like the real graphs' auto-scale
+    if (v < minv) v = minv;
+    float p = std::pow(10.f, std::floor(std::log10(v)));
+    float m = v / p;
+    return (m <= 1.f ? 1.f : m <= 2.f ? 2.f : m <= 5.f ? 5.f : 10.f) * p;
+}
+
+static void DrawGraph(HDC dc, const RECT& r, const Series* ser, int ns, float vmax, COLORREF frame, bool grid) {
+    Fill(dc, r, G_BG);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 4 || h < 4) return;
+    int nvis = VisSamples();
+    float dx = (float)w / (float)(nvis - 1);
+    if (grid) {
+        for (int k = 1; k < 10; k++) { int y = r.top + h * k / 10; RECT l = {r.left, y, r.right, y + 1}; Fill(dc, l, G_GRID); }
+        float sp = (float)w / 10.f, shift = std::fmod((float)g_perfTicks * dx, sp);
+        for (int k = 0;; k++) {
+            int x = r.right - (int)(shift + k * sp);
+            if (x <= r.left) break;
+            RECT l = {x, r.top, x + 1, r.bottom}; Fill(dc, l, G_GRID);
+        }
+    }
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+    SetBkMode(dc, TRANSPARENT);
+    static std::vector<POINT> pts;
+    for (int si = 0; si < ns; si++) {
+        const Series& s = ser[si];
+        int m = std::min(s.h->cnt, nvis);
+        if (m < 2) continue;
+        pts.clear();
+        for (int k = m - 1; k >= 0; k--) {
+            float v = std::min(1.f, std::max(0.f, s.h->at(k) / vmax));
+            pts.push_back({(LONG)(r.right - k * dx), (LONG)(r.bottom - 1 - v * (h - 2))});
+        }
+        if (s.doFill) {
+            pts.push_back({pts.back().x, r.bottom});
+            pts.push_back({pts.front().x, r.bottom});
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, s.fill);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            Polygon(dc, pts.data(), (int)pts.size());
+            pts.pop_back(); pts.pop_back();
+        }
+        HPEN pen = CreatePen(s.dashed ? PS_DOT : PS_SOLID, s.dashed ? 1 : std::max(1, S(1)), s.line);
+        HGDIOBJ op = SelectObject(dc, pen);
+        Polyline(dc, pts.data(), (int)pts.size());
+        SelectObject(dc, op); DeleteObject(pen);
+    }
+    RestoreDC(dc, saved);
+    Frame(dc, r, frame);
+}
+
+// ---- number formatting ----
+static void FmtBytes(double b, wchar_t* o, int n) {
+    if (b >= 1073741824.0) swprintf(o, n, L"%.1f GB", b / 1073741824.0);
+    else if (b >= 1048576.0) swprintf(o, n, L"%.0f MB", b / 1048576.0);
+    else swprintf(o, n, L"%.0f KB", b / 1024.0);
+}
+static void FmtBitRate(double bps, wchar_t* o, int n) {
+    if (bps >= 1e9) swprintf(o, n, L"%.1f Gbps", bps / 1e9);
+    else if (bps >= 1e6) swprintf(o, n, L"%.1f Mbps", bps / 1e6);
+    else swprintf(o, n, L"%.0f Kbps", bps / 1e3);
+}
+static void FmtByteRate(double bps, wchar_t* o, int n) {
+    if (bps >= 1048576.0) swprintf(o, n, L"%.1f MB/s", bps / 1048576.0);
+    else swprintf(o, n, L"%.0f KB/s", bps / 1024.0);
+}
+
+// ---- layout helpers ----
+struct Pane { int x, xr, y, bottom; };
+static void PTitle(HDC dc, const Pane& p, int& y, const wchar_t* title, const wchar_t* right) {
+    RECT t = {p.x, y, p.x + S(220), y + S(34)};
+    Txt(dc, title, t, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_TEXT, g_fontTitle);
+    RECT r = {p.x + S(220), y, p.xr, y + S(34)};
+    Txt(dc, right, r, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS, C_DIM, g_font);
+    y += S(38);
+}
+static void PLabel(HDC dc, const Pane& p, int& y, const wchar_t* left, const wchar_t* right) {
+    RECT a = {p.x, y, p.xr, y + S(18)};
+    Txt(dc, left, a, DT_LEFT | DT_VCENTER, C_DIM, g_font);
+    Txt(dc, right, a, DT_RIGHT | DT_VCENTER, C_DIM, g_font);
+    y += S(20);
+}
+static void PCaption(HDC dc, const Pane& p, int& y) {
+    RECT a = {p.x, y + S(2), p.xr, y + S(20)};
+    Txt(dc, L"60 seconds", a, DT_LEFT | DT_VCENTER, C_DIM, g_font);
+    Txt(dc, L"0", a, DT_RIGHT | DT_VCENTER, C_DIM, g_font);
+    y += S(24);
+}
+static void PBig(HDC dc, int x, int y, const wchar_t* label, const wchar_t* val) {
+    RECT a = {x, y, x + S(125), y + S(17)};
+    Txt(dc, label, a, DT_LEFT | DT_VCENTER, C_DIM, g_font);
+    RECT b = {x, y + S(17), x + S(125), y + S(46)};
+    Txt(dc, val, b, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_TEXT, g_fontNum);
+}
+static void PRow(HDC dc, int x, int xr, int y, const wchar_t* label, const wchar_t* val) {
+    int lw = S(125);
+    RECT a = {x, y, x + lw, y + S(20)};
+    Txt(dc, label, a, DT_LEFT | DT_VCENTER, C_DIM, g_font);
+    RECT b = {x + lw, y, std::max(x + lw + S(40), xr), y + S(20)};
+    Txt(dc, val, b, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_TEXT, g_font);
+}
+static int ListX(const Pane& p) { return std::max(p.x + S(390), p.xr - S(280)); }
+
+// ---- panels ----
+static void PaintCpu(HDC dc, const Pane& p) {
+    int y = p.y; wchar_t b[96];
+    PTitle(dc, p, y, L"CPU", g_cpu.name.c_str());
+    PLabel(dc, p, y, g_cpuLogical ? L"% Utilization over 60 seconds" : L"% Utilization", L"100%");
+    int gh = std::max(S(90), std::min(S(340), p.bottom - y - S(230)));
+    RECT g = {p.x, y, p.xr, y + gh};
+    if (!g_cpuLogical) {
+        Series s[2]; int n = 0;
+        s[n++] = {&g_hCpu, P_CPU, Blend(G_BG, P_CPU, 0.30f), false, true};
+        if (g_showKernel) s[n++] = {&g_hKernel, Blend(P_CPU, G_BG, 0.35f), Blend(G_BG, P_CPU, 0.55f), false, true};
+        DrawGraph(dc, g, s, n, 100.f, P_CPU, true);
+    } else {
+        int nc = std::max(1, (int)g_coreHist.size());
+        int cols = (int)std::ceil(std::sqrt((double)nc)), rows = (nc + cols - 1) / cols, gap = S(4);
+        int cw = (g.right - g.left - (cols - 1) * gap) / cols, ch = (g.bottom - g.top - (rows - 1) * gap) / rows;
+        for (int i = 0; i < (int)g_coreHist.size(); i++) {
+            int cx = i % cols, cy = i / cols;
+            RECT cell = {g.left + cx * (cw + gap), g.top + cy * (ch + gap), 0, 0};
+            cell.right = cell.left + cw; cell.bottom = cell.top + ch;
+            Series s = {&g_coreHist[i], P_CPU, Blend(G_BG, P_CPU, 0.30f), false, true};
+            DrawGraph(dc, cell, &s, 1, 100.f, P_CPU, false);
+        }
+    }
+    y = g.bottom; PCaption(dc, p, y);
+    int sy = y + S(6);
+    swprintf(b, 96, L"%d%%", (int)(g_cpuTotal + 0.5)); PBig(dc, p.x, sy, L"Utilization", b);
+    swprintf(b, 96, L"%.2f GHz", g_cpu.curMhz / 1000.0); PBig(dc, p.x + S(130), sy, L"Speed", b);
+    swprintf(b, 96, L"%lu", (unsigned long)g_procCount); PBig(dc, p.x, sy + S(52), L"Processes", b);
+    swprintf(b, 96, L"%lu", (unsigned long)g_thrCount); PBig(dc, p.x + S(130), sy + S(52), L"Threads", b);
+    swprintf(b, 96, L"%lu", (unsigned long)g_hndCount); PBig(dc, p.x + S(260), sy + S(52), L"Handles", b);
+    PBig(dc, p.x, sy + S(104), L"Up time", g_uptime);
+    int x2 = ListX(p), ry = sy;
+    swprintf(b, 96, L"%.2f GHz", g_cpu.baseMhz / 1000.0); PRow(dc, x2, p.xr, ry, L"Base speed:", b); ry += S(21);
+    swprintf(b, 96, L"%d", g_cpu.sockets); PRow(dc, x2, p.xr, ry, L"Sockets:", b); ry += S(21);
+    swprintf(b, 96, L"%d", g_cpu.cores); PRow(dc, x2, p.xr, ry, L"Cores:", b); ry += S(21);
+    swprintf(b, 96, L"%d", g_cpu.logical); PRow(dc, x2, p.xr, ry, L"Logical processors:", b); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"Virtualization:", g_cpu.virt ? L"Enabled" : L"Disabled"); ry += S(21);
+    FmtBytes((double)g_cpu.l1, b, 96); PRow(dc, x2, p.xr, ry, L"L1 cache:", g_cpu.l1 ? b : L"N/A"); ry += S(21);
+    FmtBytes((double)g_cpu.l2, b, 96); PRow(dc, x2, p.xr, ry, L"L2 cache:", g_cpu.l2 ? b : L"N/A"); ry += S(21);
+    FmtBytes((double)g_cpu.l3, b, 96); PRow(dc, x2, p.xr, ry, L"L3 cache:", g_cpu.l3 ? b : L"N/A");
+}
+
+static void PaintMem(HDC dc, const Pane& p) {
+    int y = p.y; wchar_t b[96], b2[96];
+    swprintf(b, 96, L"%.1f GB", (double)g_ml.total / 1073741824.0);
+    PTitle(dc, p, y, L"Memory", b);
+    PLabel(dc, p, y, L"Memory usage", b);
+    int gh = std::max(S(80), std::min(S(300), p.bottom - y - S(290)));
+    RECT g = {p.x, y, p.xr, y + gh};
+    Series s = {&g_hMem, P_MEM, Blend(G_BG, P_MEM, 0.30f), false, true};
+    DrawGraph(dc, g, &s, 1, 100.f, P_MEM, true);
+    y = g.bottom; PCaption(dc, p, y);
+    PLabel(dc, p, y, L"Memory composition", L"");
+    RECT bar = {p.x, y, p.xr, y + S(28)};
+    Fill(dc, bar, G_BG);
+    ULONGLONG used = g_ml.total > g_ml.avail ? g_ml.total - g_ml.avail : 0;
+    if (g_ml.total) {
+        RECT f = bar; f.right = bar.left + (int)((double)(bar.right - bar.left) * used / g_ml.total);
+        Fill(dc, f, Blend(G_BG, P_MEM, 0.55f));
+    }
+    Frame(dc, bar, P_MEM);
+    y = bar.bottom + S(10);
+    FmtBytes((double)used, b, 96); FmtBytes((double)g_ml.avail, b2, 96);
+    PBig(dc, p.x, y, L"In use", b); PBig(dc, p.x + S(130), y, L"Available", b2);
+    wchar_t c1[48], c2[48]; FmtBytes((double)g_ml.commit, c1, 48); FmtBytes((double)g_ml.commitLimit, c2, 48);
+    swprintf(b, 96, L"%ls/%ls", c1, c2); PBig(dc, p.x, y + S(52), L"Committed", b);
+    FmtBytes((double)g_ml.cached, b, 96); PBig(dc, p.x + S(130), y + S(52), L"Cached", b);
+    FmtBytes((double)g_ml.paged, b, 96); PBig(dc, p.x, y + S(104), L"Paged pool", b);
+    FmtBytes((double)g_ml.nonpaged, b, 96); PBig(dc, p.x + S(130), y + S(104), L"Non-paged pool", b);
+    int x2 = ListX(p), ry = y;
+    PRow(dc, x2, p.xr, ry, L"Speed:", g_memSpeed.empty() ? L"N/A" : g_memSpeed.c_str()); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"Slots used:", g_memSlots.empty() ? L"N/A" : g_memSlots.c_str()); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"Form factor:", g_memForm.empty() ? L"N/A" : g_memForm.c_str()); ry += S(21);
+    FmtBytes((double)g_ml.reserved, b, 96); PRow(dc, x2, p.xr, ry, L"Hardware reserved:", b);
+}
+
+static void PaintDisk(HDC dc, const Pane& p, DiskInfo& d) {
+    int y = p.y; wchar_t b[96];
+    PTitle(dc, p, y, d.name.c_str(), d.model.c_str());
+    PLabel(dc, p, y, L"Active time", L"100%");
+    int gh = std::max(S(70), std::min(S(260), p.bottom - y - S(330)));
+    RECT g = {p.x, y, p.xr, y + gh};
+    Series s = {&d.active, P_DISK, Blend(G_BG, P_DISK, 0.30f), false, true};
+    DrawGraph(dc, g, &s, 1, 100.f, P_DISK, true);
+    y = g.bottom; PCaption(dc, p, y);
+    float vmax = NiceMax(std::max(HistMax(d.rd), HistMax(d.wr)), 100.f * 1024.f);
+    FmtByteRate(vmax, b, 96);
+    PLabel(dc, p, y, L"Disk transfer rate", b);
+    RECT g2 = {p.x, y, p.xr, y + S(80)};
+    Series s2[2] = {{&d.rd, P_DISK, Blend(G_BG, P_DISK, 0.30f), false, true}, {&d.wr, P_DISK, 0, true, false}};
+    DrawGraph(dc, g2, s2, 2, vmax, P_DISK, true);
+    y = g2.bottom + S(8);
+    swprintf(b, 96, L"%d%%", (int)(d.activePct + 0.5)); PBig(dc, p.x, y, L"Active time", b);
+    swprintf(b, 96, L"%.1f ms", d.respMs); PBig(dc, p.x + S(130), y, L"Average response time", b);
+    FmtByteRate(d.rdBps, b, 96); PBig(dc, p.x, y + S(52), L"Read speed", b);
+    FmtByteRate(d.wrBps, b, 96); PBig(dc, p.x + S(130), y + S(52), L"Write speed", b);
+    int x2 = ListX(p), ry = y;
+    FmtBytes((double)d.capacity, b, 96); PRow(dc, x2, p.xr, ry, L"Capacity:", d.capacity ? b : L"N/A"); ry += S(21);
+    FmtBytes((double)d.formatted, b, 96); PRow(dc, x2, p.xr, ry, L"Formatted:", d.formatted ? b : L"N/A"); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"System disk:", d.sys ? L"Yes" : L"No"); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"Page file:", d.pagefile ? L"Yes" : L"No"); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"Type:", d.type.c_str());
+}
+
+static void PaintNet(HDC dc, const Pane& p, NetIf& n) {
+    int y = p.y; wchar_t b[96];
+    PTitle(dc, p, y, n.alias.c_str(), n.desc.c_str());
+    float vmax = NiceMax(std::max(HistMax(n.recv), HistMax(n.send)), 100000.f);
+    FmtBitRate(vmax, b, 96);
+    PLabel(dc, p, y, L"Throughput", b);
+    int gh = std::max(S(90), std::min(S(320), p.bottom - y - S(240)));
+    RECT g = {p.x, y, p.xr, y + gh};
+    Series s[2] = {{&n.recv, P_NET, Blend(G_BG, P_NET, 0.30f), false, true}, {&n.send, P_NET, 0, true, false}};
+    DrawGraph(dc, g, s, 2, vmax, P_NET, true);
+    y = g.bottom; PCaption(dc, p, y);
+    y += S(4);
+    FmtBitRate(n.sendBps, b, 96); PBig(dc, p.x, y, L"Send", b);
+    FmtBitRate(n.recvBps, b, 96); PBig(dc, p.x + S(130), y, L"Receive", b);
+    int x2 = ListX(p), ry = y;
+    const wchar_t* kind = n.type == IF_TYPE_IEEE80211 ? L"Wi-Fi" : n.type == IF_TYPE_ETHERNET_CSMACD ? L"Ethernet" : L"Other";
+    PRow(dc, x2, p.xr, ry, L"Connection type:", kind); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"IPv4 address:", n.ipv4.empty() ? L"Not available" : n.ipv4.c_str()); ry += S(21);
+    PRow(dc, x2, p.xr, ry, L"IPv6 address:", n.ipv6.empty() ? L"Not available" : n.ipv6.c_str()); ry += S(21);
+    FmtBitRate((double)n.speed, b, 96); PRow(dc, x2, p.xr, ry, L"Link speed:", n.speed ? b : L"Unknown");
+}
+
+static void PaintGpu(HDC dc, const Pane& p) {
+    int y = p.y; wchar_t b[96];
+    const GpuAdapter& ga = g_gpus[0];
+    PTitle(dc, p, y, L"GPU 0", ga.name.c_str());
+    if (!g_gpuOk) {
+        RECT r = {p.x, y, p.xr, y + S(80)};
+        SelectObject(dc, g_font); SetTextColor(dc, C_DIM); SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, L"GPU usage isn't available on this system.\nIt needs a Windows 10 graphics driver (WDDM 2.0 or newer) "
+                      L"that provides the \"GPU Engine\" performance counters.", -1, &r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        return;
+    }
+    const int slot[4] = {GE_3D, GE_COPY, GE_DEC, g_gSawProc ? GE_PROC : GE_ENC};
+    const wchar_t* nm[4] = {L"3D", L"Copy", L"Video Decode", g_gSawProc ? L"Video Processing" : L"Video Encode"};
+    int gap = S(14), colw = (p.xr - p.x - gap) / 2;
+    int eh = std::max(S(40), std::min(S(110), (p.bottom - y - S(240)) / 2));
+    for (int i = 0; i < 4; i++) {
+        int cx = i % 2, cy = i / 2;
+        int x = p.x + cx * (colw + gap), ly = y + cy * (eh + S(24));
+        RECT lab = {x, ly, x + colw, ly + S(18)};
+        Txt(dc, nm[i], lab, DT_LEFT | DT_VCENTER, C_DIM, g_font);
+        swprintf(b, 96, L"%d%%", (int)(g_gNow[slot[i]] + 0.5));
+        Txt(dc, b, lab, DT_RIGHT | DT_VCENTER, C_DIM, g_font);
+        RECT gr = {x, ly + S(20), x + colw, ly + S(20) + eh};
+        Series s = {&g_gEng[slot[i]], P_GPU, Blend(G_BG, P_GPU, 0.30f), false, true};   // blue 3D / engine lines
+        DrawGraph(dc, gr, &s, 1, 100.f, P_GPU, true);
+    }
+    y += 2 * (eh + S(24)) + S(2);
+    float dedMax = ga.ded >= (1u << 20) ? (float)ga.ded : NiceMax(HistMax(g_gDed), 64.f * 1048576.f);
+    float shrMax = ga.shared ? (float)ga.shared : NiceMax(HistMax(g_gShr), 64.f * 1048576.f);
+    int mh = std::max(S(36), std::min(S(70), p.bottom - y - S(160)));
+    RECT l1 = {p.x, y, p.x + colw, y + S(18)}, l2 = {p.x + colw + gap, y, p.xr, y + S(18)};
+    Txt(dc, L"Dedicated GPU memory usage", l1, DT_LEFT | DT_VCENTER, C_DIM, g_font);
+    FmtBytes(dedMax, b, 96); Txt(dc, b, l1, DT_RIGHT | DT_VCENTER, C_DIM, g_font);
+    Txt(dc, L"Shared GPU memory usage", l2, DT_LEFT | DT_VCENTER, C_DIM, g_font);
+    FmtBytes(shrMax, b, 96); Txt(dc, b, l2, DT_RIGHT | DT_VCENTER, C_DIM, g_font);
+    RECT m1 = {p.x, y + S(20), p.x + colw, y + S(20) + mh}, m2 = {p.x + colw + gap, y + S(20), p.xr, y + S(20) + mh};
+    Series sd = {&g_gDed, P_GPU, Blend(G_BG, P_GPU, 0.30f), false, true};
+    Series ss = {&g_gShr, P_GPU, Blend(G_BG, P_GPU, 0.30f), false, true};
+    DrawGraph(dc, m1, &sd, 1, dedMax, P_GPU, true);
+    DrawGraph(dc, m2, &ss, 1, shrMax, P_GPU, true);
+    y = m1.bottom + S(10);
+    wchar_t a1[40], a2[40];
+    swprintf(b, 96, L"%d%%", (int)(g_gUtil + 0.5)); PBig(dc, p.x, y, L"Utilization", b);
+    FmtBytes((double)g_gDedUse, a1, 40); FmtBytes(dedMax, a2, 40);
+    swprintf(b, 96, L"%ls/%ls", a1, a2); PBig(dc, p.x + S(130), y, L"Dedicated memory", b);
+    FmtBytes((double)g_gShrUse, a1, 40); FmtBytes(shrMax, a2, 40);
+    swprintf(b, 96, L"%ls/%ls", a1, a2); PBig(dc, p.x + S(260), y, L"Shared memory", b);
+    int x2 = ListX(p);
+    PRow(dc, x2, p.xr, y + S(52), L"Driver version:", ga.driver.empty() ? L"N/A" : ga.driver.c_str());
+}
+
+// ---- sidebar ----
+static int SideW() { return S(240); }
+static int SideItemH() { return S(66); }
+struct SideView { wchar_t t[64], s1[64], s2[64]; COLORREF col; const Hist* h1; const Hist* h2; float vmax; };
+static void SideInfo(const SideItem& it, SideView& v) {
+    v.t[0] = v.s1[0] = v.s2[0] = 0; v.h1 = v.h2 = nullptr; v.vmax = 100.f; v.col = P_CPU;
+    switch (it.kind) {
+        case 0:
+            lstrcpynW(v.t, L"CPU", 64);
+            swprintf(v.s1, 64, L"%d%%  %.2f GHz", (int)(g_cpuTotal + 0.5), g_cpu.curMhz / 1000.0);
+            v.h1 = &g_hCpu; v.col = P_CPU; break;
+        case 1: {
+            lstrcpynW(v.t, L"Memory", 64);
+            double tot = (double)g_ml.total / 1073741824.0, used = tot - (double)g_ml.avail / 1073741824.0;
+            swprintf(v.s1, 64, L"%.1f/%.1f GB (%d%%)", used, tot, (int)(g_memPct + 0.5));
+            v.h1 = &g_hMem; v.col = P_MEM; break;
+        }
+        case 2: {
+            if (it.idx >= (int)g_disks.size()) break;
+            DiskInfo& d = g_disks[it.idx];
+            lstrcpynW(v.t, d.name.c_str(), 64); lstrcpynW(v.s1, d.type.c_str(), 64);
+            swprintf(v.s2, 64, L"%d%%", (int)(d.activePct + 0.5));
+            v.h1 = &d.active; v.col = P_DISK; break;
+        }
+        case 3: {
+            if (it.idx >= (int)g_nifs.size()) break;
+            NetIf& n = g_nifs[it.idx];
+            lstrcpynW(v.t, n.alias.c_str(), 64);
+            wchar_t a[32], b[32]; FmtBitRate(n.sendBps, a, 32); FmtBitRate(n.recvBps, b, 32);
+            swprintf(v.s1, 64, L"S: %ls", a); swprintf(v.s2, 64, L"R: %ls", b);
+            v.h1 = &n.recv; v.h2 = &n.send; v.col = P_NET;
+            v.vmax = NiceMax(std::max(HistMax(n.recv), HistMax(n.send)), 100000.f); break;
+        }
+        case 4:
+            lstrcpynW(v.t, L"GPU 0", 64);
+            if (!g_gpus.empty()) lstrcpynW(v.s1, g_gpus[0].name.c_str(), 64);
+            if (g_gpuOk) swprintf(v.s2, 64, L"%d%%", (int)(g_gUtil + 0.5));
+            v.h1 = &g_gEng[GE_3D]; v.col = P_GPU; break;
+    }
+}
+static void PaintPerf(HDC dc, const RECT& c) {
+    Fill(dc, c, C_LIST);
+    int sw = SideW(), ih = SideItemH();
+    RECT sb = {0, c.top, sw, c.bottom}; Fill(dc, sb, C_CHROME);
+    RECT ln = {sw - 1, c.top, sw, c.bottom}; Fill(dc, ln, C_LINE);
+    for (int i = 0; i < (int)g_side.size(); i++) {
+        RECT ir = {0, c.top + i * ih, sw - 1, c.top + (i + 1) * ih};
+        SideView v; SideInfo(g_side[i], v);
+        bool sel = g_side[i].kind == g_perfKind && g_side[i].idx == g_perfIdx;
+        if (sel) { Fill(dc, ir, RGB(46, 46, 46)); RECT ab = {ir.left, ir.top, ir.left + S(3), ir.bottom}; Fill(dc, ab, v.col); }
+        RECT gr = {S(14), ir.top + S(10), S(14) + S(72), ir.bottom - S(10)};
+        Series s[2]; int ns = 0;
+        if (v.h1) s[ns++] = {v.h1, v.col, Blend(G_BG, v.col, 0.30f), false, true};
+        if (v.h2) s[ns++] = {v.h2, v.col, 0, true, false};
+        DrawGraph(dc, gr, s, ns, v.vmax, v.col, false);
+        RECT t1 = {S(98), ir.top + S(7), sw - S(6), ir.top + S(26)};
+        Txt(dc, v.t, t1, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_TEXT, g_fontB);
+        RECT t2 = {S(98), ir.top + S(26), sw - S(6), ir.top + S(44)};
+        Txt(dc, v.s1, t2, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_DIM, g_font);
+        RECT t3 = {S(98), ir.top + S(44), sw - S(6), ir.top + S(62)};
+        Txt(dc, v.s2, t3, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_DIM, g_font);
+    }
+    Pane p = {sw + S(20), c.right - S(20), c.top + S(10), c.bottom - S(8)};
+    switch (g_perfKind) {
+        case 0: PaintCpu(dc, p); break;
+        case 1: PaintMem(dc, p); break;
+        case 2: if (g_perfIdx < (int)g_disks.size()) PaintDisk(dc, p, g_disks[g_perfIdx]); break;
+        case 3: if (g_perfIdx < (int)g_nifs.size()) PaintNet(dc, p, g_nifs[g_perfIdx]); break;
+        case 4: if (!g_gpus.empty()) PaintGpu(dc, p); break;
+    }
+}
+static bool PerfClick(POINT pt) {
+    int top = g_menuH + g_tabH, ih = SideItemH();
+    if (pt.x < 0 || pt.x >= SideW() || pt.y < top) return false;
+    int i = (pt.y - top) / ih;
+    if (i < 0 || i >= (int)g_side.size()) return true;
+    g_perfKind = g_side[i].kind; g_perfIdx = g_side[i].idx;
+    PerfInvalidate();
+    return true;
+}
+static void PerfContext(POINT pt) {
+    if (g_perfKind != 0 || pt.x < SideW() || pt.y < g_menuH + g_tabH) return;
+    HMENU m = CreatePopupMenu(), sub = CreatePopupMenu();
+    AppendMenuW(sub, MF_STRING | (g_cpuLogical ? 0 : MF_CHECKED), IDM_CPU_OVERALL, L"Overall utilization");
+    AppendMenuW(sub, MF_STRING | (g_cpuLogical ? MF_CHECKED : 0), IDM_CPU_LOGICAL, L"Logical processors");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Change graph to");
+    AppendMenuW(m, MF_STRING | (g_showKernel ? MF_CHECKED : 0), IDM_KERNEL, L"Show kernel times");
+    POINT s = pt; ClientToScreen(g_main, &s);
+    int cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, s.x, s.y, 0, g_main, nullptr);
+    DestroyMenu(m);
+    if (cmd) DoCommand(cmd);
+}
+
 static void PaintMain(HDC dc, const RECT& paint) {
     RECT c; GetClientRect(g_main, &c);
     RECT tmp, top = TopRect(), bot = BotRect();
@@ -970,9 +1823,12 @@ static void PaintMain(HDC dc, const RECT& paint) {
     if (g_tab != 0) {
         RECT ct = {0, g_menuH + g_tabH, c.right, c.bottom - g_bottomH};
         if (IntersectRect(&tmp, &paint, &ct)) {
-            Fill(dc, ct, C_LIST);
-            wchar_t msg[96]; swprintf(msg, 96, L"The \"%ls\" tab isn't implemented yet.", kTabs[g_tab]);
-            Txt(dc, msg, ct, DT_CENTER | DT_VCENTER, C_DIM, g_font);
+            if (g_tab == 1) { MemDC m(dc, tmp); PaintPerf(m.dc, ct); }
+            else {
+                Fill(dc, ct, C_LIST);
+                wchar_t msg[96]; swprintf(msg, 96, L"The \"%ls\" tab isn't implemented yet.", kTabs[g_tab]);
+                Txt(dc, msg, ct, DT_CENTER | DT_VCENTER, C_DIM, g_font);
+            }
         }
     }
 }
@@ -1042,6 +1898,9 @@ static void DoCommand(int id) {
         case IDM_SPEED_HIGH: case IDM_SPEED_NORMAL: case IDM_SPEED_LOW: case IDM_SPEED_PAUSED: SetSpeed(id); break;
         case IDM_EXPANDALL: g_expandAllPending = true; for (auto& g : g_groupCollapsed) g = false; Rebuild(); break;
         case IDM_COLLAPSEALL: g_expanded.clear(); Rebuild(); break;
+        case IDM_CPU_OVERALL: g_cpuLogical = false; PerfInvalidate(); break;
+        case IDM_CPU_LOGICAL: g_cpuLogical = true; PerfInvalidate(); break;
+        case IDM_KERNEL: g_showKernel = !g_showKernel; PerfInvalidate(); break;
         case IDM_ENDTASK: EndSelectedTask(); break;
         case IDM_TOGGLE: ToggleRow(g_selIdx); break;
         case IDM_OPENLOC:
@@ -1235,7 +2094,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetTimer(h, ID_TIMER, 400, nullptr);            // quick second sample so numbers appear fast
             return 0;
         }
-        case WM_SIZE: Layout(); return 0;
+        case WM_SIZE: Layout(); InvalidateRect(h, nullptr, FALSE); return 0;
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mm = (MINMAXINFO*)l; mm->ptMinTrackSize.x = S(520); mm->ptMinTrackSize.y = S(380); return 0;
         }
@@ -1299,6 +2158,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (mi >= 0) { ShowMenuBar(mi); return 0; }
             int ti = HitTab(p);
             if (ti >= 0) { if (ti != g_tab) SetTab(ti); return 0; }
+            if (g_tab == 1 && PerfClick(p)) return 0;
             int bi = HitBtn(p);
             if (bi >= 0) { g_downBtn = bi; SetCapture(h); RECT b = BotRect(); InvalidateRect(h, &b, FALSE); }
             return 0;
@@ -1311,8 +2171,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else EndSelectedTask(); }
             }
             return 0;
+        case WM_RBUTTONUP:
+            if (g_tab == 1) PerfContext({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+            return 0;
         case WM_DESTROY:
             KillTimer(h, ID_TIMER);
+            PerfShutdown();
             StopEtw();
             { std::lock_guard<std::mutex> lk(g_qm); g_quit = true; }
             g_qcv.notify_all();
