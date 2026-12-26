@@ -42,6 +42,7 @@
 #include <powrprof.h>
 #include <psapi.h>
 #include <dxgi.h>
+#include <dbghelp.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wmistr.h>
@@ -137,12 +138,14 @@ enum {
     IDM_SPEED_HIGH, IDM_SPEED_NORMAL, IDM_SPEED_LOW, IDM_SPEED_PAUSED,
     IDM_EXPANDALL, IDM_COLLAPSEALL,
     IDM_ENDTASK, IDM_TOGGLE, IDM_OPENLOC, IDM_SEARCH, IDM_PROPS,
-    IDM_CPU_OVERALL, IDM_CPU_LOGICAL, IDM_KERNEL, IDM_SUMMARY
+    IDM_CPU_OVERALL, IDM_CPU_LOGICAL, IDM_KERNEL, IDM_SUMMARY,
+    IDM_D_END, IDM_D_TREE, IDM_D_PRI0, IDM_D_PRI1, IDM_D_PRI2, IDM_D_PRI3, IDM_D_PRI4, IDM_D_PRI5,
+    IDM_D_DUMP, IDM_D_OPENLOC, IDM_D_SEARCH, IDM_D_PROPS
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
 static HINSTANCE g_inst;
-static HWND g_main, g_list, g_hdr;
+static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr;      // g_dlist/g_dhdr = Details tab list + header
 static int  g_dpi = 96;
 static inline int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -150,7 +153,9 @@ static HFONT g_font, g_fontB, g_fontPct, g_fontTitle, g_fontNum;
 static HPEN  g_penChev;
 static HIMAGELIST g_sysIL;
 static int g_genericIcon = 0, g_iconPx = 16;
-static int g_menuH, g_tabH, g_bottomH, g_hdrH, g_rowH;
+static int g_menuH, g_tabH, g_bottomH, g_hdrH, g_dhdrH, g_rowH;
+static void DetailsTick();
+static void DetailsEnter();
 
 static const wchar_t* kMenus[] = {L"File", L"Options", L"View"};
 static const wchar_t* kTabs[]  = {L"Processes", L"Performance", L"App history", L"Startup", L"Users", L"Details", L"Services"};
@@ -254,6 +259,8 @@ struct Proc {
     bool seen = false, hasWin = false, hung = false, isWin = false;
     ULONGLONG cpuPrev = 0, ioPrev = 0, mem = 0;
     double cpu = 0, disk = 0, net = 0;
+    std::wstring user, desc; bool userTried = false; int arch = 0;   // Details tab: arch 1=x86 2=x64 3=ARM64
+    LONG basePrio = 8; ULONG threads = 0, handles = 0;
 };
 struct Row {
     uint8_t kind = 0;      // 0 group header, 1 app, 2 process, 3 child of app
@@ -609,6 +616,7 @@ static void Sample() {
             pr->mem = (ULONGLONG)s->WorkingSetPrivateSize.QuadPart;
             if (!pr->mem) pr->mem = (ULONGLONG)s->WorkingSetSize;
             pr->seen = true; pr->hasWin = false; pr->hung = false;
+            pr->threads = s->NumberOfThreads; pr->handles = s->HandleCount; pr->basePrio = s->BasePriority;
         }
         if (!s->NextEntryOffset) break;
         ptr += s->NextEntryOffset;
@@ -619,7 +627,7 @@ static void Sample() {
         else { it->second->seen = false; ++it; }
     }
 
-    if (g_tab == 0) RefreshWindows();           // window info is only needed by the Processes tab
+    if (g_tab == 0 || g_tab == 5) RefreshWindows();   // window info is only needed by the Processes / Details tabs
 
     // totals ---------------------------------------------------------------
     FILETIME fi, fk, fu;
@@ -1160,6 +1168,7 @@ static void Refresh() {
     Sample();
     if (g_tab == 0) { BuildRows(); ApplyRows(); }          // hidden tabs cost nothing
     else if (g_tab == 1) PerfTick();
+    else if (g_tab == 5) DetailsTick();
 }
 static void Rebuild() { BuildRows(); ApplyRows(); }
 
@@ -1321,11 +1330,17 @@ static void RebuildGdi() {
     g_fontB = MakeFont(MulDiv(9, g_dpi, 72), FW_SEMIBOLD);
     g_fontPct = MakeFont(MulDiv(13, g_dpi, 72), FW_NORMAL);
     g_penChev = CreatePen(PS_SOLID, std::max(1, S(1)), C_DIM);
-    ApplyChromeMetrics(); g_hdrH = S(56); g_rowH = S(24); g_iconPx = S(16);
+    ApplyChromeMetrics(); g_hdrH = S(56); g_dhdrH = S(30); g_rowH = S(24); g_iconPx = S(16);
     if (g_list) {
         SendMessageW(g_list, WM_SETFONT, (WPARAM)g_font, TRUE);
         HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);      // controls row height only
         HIMAGELIST old = ListView_SetImageList(g_list, il, LVSIL_SMALL);
+        if (old) ImageList_Destroy(old);
+    }
+    if (g_dlist) {
+        SendMessageW(g_dlist, WM_SETFONT, (WPARAM)g_font, TRUE);
+        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
+        HIMAGELIST old = ListView_SetImageList(g_dlist, il, LVSIL_SMALL);
         if (old) ImageList_Destroy(old);
     }
 }
@@ -1375,6 +1390,10 @@ static void Layout() {
     int h = std::max(0, bottom - top);
     MoveWindow(g_list, 0, top, c.right, h, TRUE);
     SendMessageW(g_list, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, h));
+    if (g_dlist) {
+        MoveWindow(g_dlist, 0, top, c.right, h, TRUE);
+        SendMessageW(g_dlist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, h));
+    }
     if (g_simple) ListView_SetColumnWidth(g_list, 0, std::max(100, (int)c.right - GetSystemMetrics(SM_CXVSCROLL)));
 }
 static void ApplyColumnDefaults() {
@@ -1383,8 +1402,10 @@ static void ApplyColumnDefaults() {
 static void SetTab(int t) {
     g_tab = t;
     ShowWindow(g_list, t == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_dlist, t == 5 ? SW_SHOW : SW_HIDE);
     if (t == 0) { RefreshWindows(); Rebuild(); SetFocus(g_list); }
     else if (t == 1) PerfEnter();
+    else if (t == 5) { RefreshWindows(); DetailsEnter(); SetFocus(g_dlist); }
     InvalidateRect(g_main, nullptr, FALSE);
 }
 static void SetSimple(bool s) {
@@ -1404,7 +1425,473 @@ static void SetSimple(bool s) {
     Rebuild();
     RECT b = BotRect(); InvalidateRect(g_main, &b, FALSE);
 }
-static bool EndEnabled() { return g_selIdx >= 0 && g_selIdx < (int)g_rows.size() && g_rows[g_selIdx].kind != 0; }
+// =============================================================================
+//  DETAILS TAB - flat process list (like the Windows 10 Details tab)
+// =============================================================================
+static void DoCommand(int id);
+
+enum { DC_NAME, DC_PID, DC_STATUS, DC_USER, DC_CPU, DC_CPUTIME, DC_MEM, DC_THREADS, DC_PRIO, DC_ARCH, DC_DESC, DC_N };
+static const wchar_t* kDCols[DC_N] = {L"Name", L"PID", L"Status", L"User name", L"CPU", L"CPU time",
+                                      L"Memory (private working set)", L"Threads", L"Base priority", L"Architecture", L"Description"};
+static const int kDColW[DC_N] = {190, 64, 100, 130, 60, 90, 200, 70, 100, 100, 320};
+static bool DRight(int c) { return c == DC_PID || c == DC_CPU || c == DC_CPUTIME || c == DC_MEM || c == DC_THREADS; }
+
+static std::vector<Proc*> g_drows;
+static Proc g_idleProc;
+static int g_dSortCol = DC_NAME; static bool g_dSortAsc = true;
+static int g_dSelIdx = -1; static bool g_dHasSel = false, g_dInRefresh = false, g_dCurSel = false;
+static DWORD g_dSelPid = 0; static LONGLONG g_dSelCreate = 0;
+static int g_dHdrHot = -1;
+
+static Proc* DSel() { return (g_dSelIdx >= 0 && g_dSelIdx < (int)g_drows.size()) ? g_drows[g_dSelIdx] : nullptr; }
+
+// ---- user name + architecture (looked up once per process, only when the tab is used) ----
+static int NativeArch() {
+    static int a = -1;
+    if (a < 0) {
+        SYSTEM_INFO si; GetNativeSystemInfo(&si);
+        a = si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? 2 : si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? 3 : 1;
+    }
+    return a;
+}
+static void ResolveUser(Proc* p) {
+    static std::unordered_map<std::string, std::wstring> sidCache;
+    p->userTried = true;
+    if (p->pid == 4) p->user = L"SYSTEM";
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->pid);
+    if (!h) return;
+    BOOL wow = FALSE;
+    if (IsWow64Process(h, &wow)) p->arch = wow ? 1 : NativeArch();
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(h, TOKEN_QUERY, &tok)) {
+        DWORD len = 0;
+        GetTokenInformation(tok, TokenUser, nullptr, 0, &len);
+        if (len) {
+            std::vector<BYTE> b(len);
+            if (GetTokenInformation(tok, TokenUser, b.data(), len, &len)) {
+                PSID sid = ((TOKEN_USER*)b.data())->User.Sid;
+                std::string key((const char*)sid, GetLengthSid(sid));
+                auto it = sidCache.find(key);
+                if (it == sidCache.end()) {
+                    wchar_t name[128], dom[128]; DWORD nl = 128, dl = 128; SID_NAME_USE use;
+                    std::wstring r;
+                    if (LookupAccountSidW(nullptr, sid, name, &nl, dom, &dl, &use)) r = name;
+                    it = sidCache.emplace(key, r).first;
+                }
+                p->user = it->second;
+            }
+        }
+        CloseHandle(tok);
+    }
+    CloseHandle(h);
+}
+
+// ---- rows ----
+static bool DLess(const Proc* a, const Proc* b) {
+    auto cmp = [](double x, double y) { return x < y ? -1 : x > y ? 1 : 0; };
+    int c = 0;
+    switch (g_dSortCol) {
+        case DC_NAME: c = _wcsicmp(a->image.c_str(), b->image.c_str()); break;
+        case DC_PID: c = cmp(a->pid, b->pid); break;
+        case DC_STATUS: c = (int)a->hung - (int)b->hung; break;
+        case DC_USER: c = _wcsicmp(a->user.c_str(), b->user.c_str()); break;
+        case DC_CPU: c = cmp(a->cpu, b->cpu); break;
+        case DC_CPUTIME: c = cmp((double)a->cpuPrev, (double)b->cpuPrev); break;
+        case DC_MEM: c = cmp((double)a->mem, (double)b->mem); break;
+        case DC_THREADS: c = cmp(a->threads, b->threads); break;
+        case DC_PRIO: c = cmp(a->basePrio, b->basePrio); break;
+        case DC_ARCH: c = cmp(a->arch, b->arch); break;
+        case DC_DESC: c = _wcsicmp(a->desc.c_str(), b->desc.c_str()); break;
+    }
+    if (!g_dSortAsc) c = -c;
+    if (c) return c < 0;
+    return a->pid < b->pid;
+}
+static void DetailsBuild() {
+    if (g_idleProc.image.empty()) {
+        g_idleProc.image = L"System Idle Process"; g_idleProc.name = g_idleProc.image;
+        g_idleProc.desc = L"Percentage of time the processor is idle"; g_idleProc.user = L"SYSTEM";
+        g_idleProc.userTried = true; g_idleProc.basePrio = 0; g_idleProc.arch = NativeArch();
+    }
+    g_idleProc.cpu = std::max(0.0, 100.0 - g_cpuTotal);
+    g_idleProc.cpuPrev = g_pI;                               // total idle time across all CPUs
+    g_idleProc.threads = (ULONG)g_nCpu;
+    g_drows.clear();
+    g_drows.push_back(&g_idleProc);
+    for (auto& kv : g_procs) {
+        Proc* p = kv.second.get();
+        if (!p->userTried) ResolveUser(p);
+        g_drows.push_back(p);
+    }
+    std::sort(g_drows.begin(), g_drows.end(), DLess);
+}
+static void DetailsApply() {
+    g_dInRefresh = true;
+    ListView_SetItemCountEx(g_dlist, (int)g_drows.size(), LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+    int found = -1;
+    if (g_dHasSel) {
+        for (int i = 0; i < (int)g_drows.size(); i++)
+            if (g_drows[i]->pid == g_dSelPid && g_drows[i]->create == g_dSelCreate) { found = i; break; }
+        if (found < 0) g_dHasSel = false;
+    }
+    if (found != g_dSelIdx) {
+        ListView_SetItemState(g_dlist, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        if (found >= 0) ListView_SetItemState(g_dlist, found, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    g_dSelIdx = found;
+    g_dInRefresh = false;
+    uint64_t hh = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { hh = (hh ^ v) * 1099511628211ull; };
+    mix(g_drows.size());
+    for (const Proc* p : g_drows) {
+        mix(p->pid); mix((uint64_t)(p->cpu + 0.5)); mix(p->cpuPrev / 10000000ull); mix(p->mem >> 10);
+        mix(p->threads); mix((uint64_t)p->basePrio); mix(p->hung ? 1 : 0);
+        mix(p->user.size() + 31 * p->desc.size() + 977 * (uint64_t)p->arch);
+    }
+    hh = hh * 31 + (uint64_t)g_dSortCol * 2 + (g_dSortAsc ? 1 : 0);
+    static uint64_t last = 0;
+    if (hh != last) { last = hh; InvalidateRect(g_dlist, nullptr, FALSE); if (g_dhdr) InvalidateRect(g_dhdr, nullptr, FALSE); }
+}
+static void DetailsTick() { DetailsBuild(); DetailsApply(); }
+static void DetailsEnter() { DetailsTick(); InvalidateRect(g_dlist, nullptr, FALSE); }
+
+// ---- text ----
+static void FmtThousands(ULONGLONG v, wchar_t* o, int n, const wchar_t* suffix) {
+    wchar_t t[32]; swprintf(t, 32, L"%llu", v);
+    wchar_t r[48]; int len = (int)wcslen(t), k = 0;
+    for (int i = 0; i < len; i++) {
+        if (i && (len - i) % 3 == 0) r[k++] = L',';
+        r[k++] = t[i];
+    }
+    r[k] = 0;
+    swprintf(o, n, L"%ls%ls", r, suffix);
+}
+static void DCellText(const Proc* p, int col, wchar_t* b, int n) {
+    b[0] = 0;
+    switch (col) {
+        case DC_NAME: lstrcpynW(b, p->image.c_str(), n); break;
+        case DC_PID: swprintf(b, n, L"%lu", (unsigned long)p->pid); break;
+        case DC_STATUS: lstrcpynW(b, p->hung ? L"Not responding" : L"Running", n); break;
+        case DC_USER: lstrcpynW(b, p->user.c_str(), n); break;
+        case DC_CPU: swprintf(b, n, L"%02d", (int)(p->cpu + 0.5)); break;
+        case DC_CPUTIME: {
+            ULONGLONG s = p->cpuPrev / 10000000ull;
+            swprintf(b, n, L"%llu:%02llu:%02llu", s / 3600, (s / 60) % 60, s % 60);
+            break;
+        }
+        case DC_MEM: FmtThousands(p->mem / 1024, b, n, L" K"); break;
+        case DC_THREADS: swprintf(b, n, L"%lu", (unsigned long)p->threads); break;
+        case DC_PRIO:
+            switch (p->basePrio) {
+                case 24: lstrcpynW(b, L"Realtime", n); break;
+                case 13: lstrcpynW(b, L"High", n); break;
+                case 10: lstrcpynW(b, L"Above normal", n); break;
+                case 8: lstrcpynW(b, L"Normal", n); break;
+                case 6: lstrcpynW(b, L"Below normal", n); break;
+                case 4: lstrcpynW(b, L"Low", n); break;
+                default: lstrcpynW(b, L"N/A", n);
+            }
+            break;
+        case DC_ARCH: lstrcpynW(b, p->arch == 1 ? L"x86" : p->arch == 2 ? L"x64" : p->arch == 3 ? L"ARM64" : L"", n); break;
+        case DC_DESC: lstrcpynW(b, p->desc.c_str(), n); break;
+    }
+}
+
+// ---- painting ----
+static void DrawDCell(NMLVCUSTOMDRAW* cd) {
+    HDC dc = cd->nmcd.hdc;
+    int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
+    if (idx < 0 || idx >= (int)g_drows.size() || col < 0 || col >= DC_N) return;
+    RECT hr;
+    if (!Header_GetItemRect(g_dhdr, col, &hr)) return;
+    POINT o = {0, 0}; MapWindowPoints(g_dhdr, g_dlist, &o, 1);
+    RECT ir;
+    if (!ListView_GetItemRect(g_dlist, idx, &ir, LVIR_BOUNDS)) return;
+    RECT rc = {hr.left + o.x, ir.top, hr.right + o.x, ir.bottom};
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    const Proc* p = g_drows[idx];
+    Fill(dc, rc, g_dCurSel ? C_SEL : C_LIST);
+    COLORREF fg = g_dCurSel ? RGB(255, 255, 255) : C_TEXT;
+    wchar_t buf[200];
+    if (col == DC_NAME) {
+        int cy = (rc.top + rc.bottom) / 2, x = rc.left + S(8);
+        int ic = p->icon >= 0 ? p->icon : g_genericIcon;
+        if (g_sysIL) ImageList_DrawEx(g_sysIL, ic, dc, x, cy - g_iconPx / 2, g_iconPx, g_iconPx, CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+        x += g_iconPx + S(6);
+        DCellText(p, col, buf, 200);
+        RECT tr = {x, rc.top, rc.right - S(4), rc.bottom};
+        Txt(dc, buf, tr, DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS, fg, g_font);
+    } else {
+        DCellText(p, col, buf, 200);
+        RECT tr = rc;
+        if (DRight(col)) { tr.right -= S(10); Txt(dc, buf, tr, DT_VCENTER | DT_RIGHT, fg, g_font); }
+        else { tr.left += S(8); Txt(dc, buf, tr, DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS, fg, g_font); }
+    }
+}
+static LRESULT DetailsCustomDraw(NMLVCUSTOMDRAW* cd) {
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT:
+            g_dCurSel = (ListView_GetItemState(g_dlist, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+            return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: DrawDCell(cd); return CDRF_SKIPDEFAULT;
+    }
+    return CDRF_DODEFAULT;
+}
+static void PaintHeaderPlain(HWND h, HDC dc) {
+    RECT cr; GetClientRect(h, &cr);
+    Fill(dc, cr, C_CHROME);
+    int n = Header_GetItemCount(h);
+    for (int i = 0; i < n && i < DC_N; i++) {
+        RECT ir; if (!Header_GetItemRect(h, i, &ir) || ir.right <= ir.left) continue;
+        if (i == g_dHdrHot) Fill(dc, ir, C_HOT);
+        RECT dv = {ir.right - 1, ir.top + S(6), ir.right, ir.bottom - S(4)}; Fill(dc, dv, C_LINE);
+        if (i == g_dSortCol) {
+            int s = std::max(2, S(3));
+            Chevron(dc, (ir.left + ir.right) / 2 - s, ir.top + S(4), s, g_dSortAsc ? 2 : 1);
+        }
+        RECT tr = {ir.left + S(8), cr.bottom - S(22), ir.right - S(10), cr.bottom - S(3)};
+        Txt(dc, kDCols[i], tr, (DRight(i) ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_END_ELLIPSIS, i == g_dHdrHot ? C_TEXT : C_DIM, g_font);
+    }
+    RECT bl = {0, cr.bottom - 1, cr.right, cr.bottom}; Fill(dc, bl, C_LINE);
+}
+static LRESULT CALLBACK DetailsHeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    switch (m) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+            RECT cr; GetClientRect(h, &cr);
+            { MemDC mem(dc, cr); PaintHeaderPlain(h, mem.dc); }
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case HDM_LAYOUT: {
+            LRESULT r = DefSubclassProc(h, m, w, l);
+            HDLAYOUT* hl = (HDLAYOUT*)l;
+            if (hl && hl->pwpos && hl->prc) { hl->pwpos->cy = g_dhdrH; hl->prc->top = hl->pwpos->y + g_dhdrH; }
+            return r;
+        }
+        case WM_MOUSEMOVE: {
+            HDHITTESTINFO hti{}; hti.pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            int it = (int)SendMessageW(h, HDM_HITTEST, 0, (LPARAM)&hti);
+            if (!(hti.flags & HHT_ONHEADER)) it = -1;
+            if (it != g_dHdrHot) { g_dHdrHot = it; InvalidateRect(h, nullptr, FALSE); }
+            TRACKMOUSEEVENT te = {sizeof te, TME_LEAVE, h, 0}; TrackMouseEvent(&te);
+            break;
+        }
+        case WM_MOUSELEAVE: if (g_dHdrHot != -1) { g_dHdrHot = -1; InvalidateRect(h, nullptr, FALSE); } break;
+        case WM_NCDESTROY: RemoveWindowSubclass(h, DetailsHeaderProc, 2); break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+static void ApplyDetailsColumns() {
+    if (!g_dlist) return;
+    for (int i = 0; i < DC_N; i++) ListView_SetColumnWidth(g_dlist, i, S(kDColW[i]));
+}
+static void CreateDetailsList(HWND parent) {
+    g_dlist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
+                              LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);          // hidden until the tab is opened
+    DarkWindow(g_dlist);
+    SetWindowTheme(g_dlist, L"DarkMode_Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(g_dlist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(g_dlist, C_LIST);
+    ListView_SetTextBkColor(g_dlist, C_LIST);
+    ListView_SetTextColor(g_dlist, C_TEXT);
+    for (int i = 0; i < DC_N; i++) {
+        LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
+        c.pszText = (LPWSTR)kDCols[i]; c.cx = S(kDColW[i]); c.iSubItem = i;
+        c.fmt = DRight(i) ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        ListView_InsertColumn(g_dlist, i, &c);
+    }
+    g_dhdr = ListView_GetHeader(g_dlist);
+    SetWindowSubclass(g_dhdr, DetailsHeaderProc, 2, 0);
+}
+
+// ---- actions ----
+static void DOpenLocation() {
+    Proc* p = DSel();
+    if (!p || p->path.empty()) return;
+    std::wstring a = L"/select,\"" + p->path + L"\"";
+    ShellExecuteW(g_main, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOW);
+}
+static void DSearchOnline() {
+    Proc* p = DSel();
+    if (!p) return;
+    std::wstring q = L"https://www.bing.com/search?q=";
+    for (wchar_t ch : p->image) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
+    ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+}
+static void DProperties() {
+    Proc* p = DSel();
+    if (!p || p->path.empty()) return;
+    SHELLEXECUTEINFOW sei{sizeof sei};
+    sei.fMask = SEE_MASK_INVOKEIDLIST; sei.hwnd = g_main; sei.lpVerb = L"properties";
+    sei.lpFile = p->path.c_str(); sei.nShow = SW_SHOW;
+    ShellExecuteExW(&sei);
+}
+static bool DKill(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (!h) return false;
+    bool ok = TerminateProcess(h, 1) != 0;
+    CloseHandle(h);
+    return ok;
+}
+static void DEndTask() {
+    Proc* p = DSel();
+    if (!p || p->pid == 0) return;
+    if (MessageBoxW(g_main, L"WARNING: Terminating a process can cause undesired results including loss of data and system "
+                            L"instability. The process will be given no chance to save its state or data before it is terminated. "
+                            L"Are you sure you want to terminate the process?",
+                    L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    if (!DKill(p->pid)) MessageBoxW(g_main, L"Unable to terminate process.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
+}
+static void DEndTree() {
+    Proc* p = DSel();
+    if (!p || p->pid == 0) return;
+    if (MessageBoxW(g_main, L"WARNING: Terminating a process tree can cause undesired results including loss of data and system "
+                            L"instability. The processes will be given no chance to save their state or data before they are "
+                            L"terminated. Are you sure you want to terminate the process tree?",
+                    L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    std::vector<Proc*> order; order.push_back(p);
+    for (size_t i = 0; i < order.size(); i++) {                 // children = processes whose parent is this one and that started later
+        Proc* cur = order[i];
+        for (auto& kv : g_procs) {
+            Proc* q = kv.second.get();
+            if (q->ppid == cur->pid && q->create > cur->create && std::find(order.begin(), order.end(), q) == order.end()) order.push_back(q);
+        }
+    }
+    bool failed = false;
+    for (size_t i = order.size(); i-- > 0;) if (!DKill(order[i]->pid)) failed = true;     // children first
+    if (failed) MessageBoxW(g_main, L"Some processes could not be terminated.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
+}
+static const DWORD kPrioClass[6] = {REALTIME_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS,
+                                    NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS};
+static const int kPrioBase[6] = {24, 13, 10, 8, 6, 4};
+static const wchar_t* kPrioName[6] = {L"Realtime", L"High", L"Above normal", L"Normal", L"Below normal", L"Low"};
+static void DSetPriority(int i) {
+    Proc* p = DSel();
+    if (!p || p->pid == 0) return;
+    if (MessageBoxW(g_main, L"Changing the priority class of this process may cause undesired results including system "
+                            L"instability. Are you sure you want to change the priority class?",
+                    L"Change priority class", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, p->pid);
+    if (!h || !SetPriorityClass(h, kPrioClass[i]))
+        MessageBoxW(g_main, L"Unable to change the priority.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
+    if (h) CloseHandle(h);
+}
+static void DDump() {
+    Proc* p = DSel();
+    if (!p || p->pid == 0) return;
+    typedef BOOL(WINAPI * DumpFn)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+                                  PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+    HMODULE dbg = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    DumpFn dump = dbg ? (DumpFn)GetProcAddress(dbg, "MiniDumpWriteDump") : nullptr;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, p->pid);
+    bool ok = false;
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    std::wstring path = std::wstring(tmp) + p->image.substr(0, p->image.rfind(L'.')) + L".DMP";
+    if (dump && hp) {
+        HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            ok = dump(hp, p->pid, hf, (MINIDUMP_TYPE)(MiniDumpWithFullMemory | MiniDumpWithHandleData | MiniDumpWithUnloadedModules),
+                      nullptr, nullptr, nullptr) != 0;
+            CloseHandle(hf);
+        }
+    }
+    if (hp) CloseHandle(hp);
+    if (dbg) FreeLibrary(dbg);
+    if (ok) MessageBoxW(g_main, (L"The dump file was created at:\n\n" + path).c_str(), L"Task Manager", MB_OK | MB_ICONINFORMATION);
+    else MessageBoxW(g_main, L"Unable to create the dump file.\n\nAccess is denied, or the process can't be dumped.", L"Task Manager", MB_OK | MB_ICONERROR);
+}
+static void DetailsCommand(int id) {
+    switch (id) {
+        case IDM_D_END: DEndTask(); break;
+        case IDM_D_TREE: DEndTree(); break;
+        case IDM_D_DUMP: DDump(); break;
+        case IDM_D_OPENLOC: DOpenLocation(); break;
+        case IDM_D_SEARCH: DSearchOnline(); break;
+        case IDM_D_PROPS: DProperties(); break;
+        default:
+            if (id >= IDM_D_PRI0 && id <= IDM_D_PRI5) DSetPriority(id - IDM_D_PRI0);
+    }
+}
+static void DShowContext(POINT screen) {
+    Proc* p = DSel();
+    if (!p) return;
+    HMENU m = CreatePopupMenu(), pri = CreatePopupMenu();
+    bool real = p->pid != 0;
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IDM_D_END, L"End task");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IDM_D_TREE, L"End process tree");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < 6; i++) AppendMenuW(pri, MF_STRING, IDM_D_PRI0 + i, kPrioName[i]);
+    for (int i = 0; i < 6; i++) if (p->basePrio == kPrioBase[i]) CheckMenuRadioItem(pri, IDM_D_PRI0, IDM_D_PRI5, IDM_D_PRI0 + i, MF_BYCOMMAND);
+    AppendMenuW(m, MF_POPUP | (real ? 0 : MF_GRAYED), (UINT_PTR)pri, L"Set priority");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IDM_D_DUMP, L"Create dump file");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    UINT f = p->path.empty() ? MF_GRAYED : 0;
+    AppendMenuW(m, MF_STRING | f, IDM_D_OPENLOC, L"Open file location");
+    AppendMenuW(m, MF_STRING, IDM_D_SEARCH, L"Search online");
+    AppendMenuW(m, MF_STRING | f, IDM_D_PROPS, L"Properties");
+    int cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, screen.x, screen.y, 0, g_main, nullptr);
+    DestroyMenu(m);
+    if (cmd) DoCommand(cmd);
+}
+
+// ---- notifications from the Details list ----
+static LRESULT OnNotifyDetails(NMHDR* nm) {
+    switch (nm->code) {
+        case NM_CUSTOMDRAW: return DetailsCustomDraw((NMLVCUSTOMDRAW*)nm);
+        case LVN_GETDISPINFOW: {
+            NMLVDISPINFOW* di = (NMLVDISPINFOW*)nm;
+            if ((di->item.mask & LVIF_TEXT) && di->item.iItem >= 0 && di->item.iItem < (int)g_drows.size())
+                DCellText(g_drows[di->item.iItem], di->item.iSubItem, di->item.pszText, di->item.cchTextMax);
+            return 0;
+        }
+        case LVN_ODFINDITEMW: return -1;
+        case LVN_COLUMNCLICK: {
+            int c = ((NMLISTVIEW*)nm)->iSubItem;
+            if (c == g_dSortCol) g_dSortAsc = !g_dSortAsc;
+            else { g_dSortCol = c; g_dSortAsc = !(c == DC_CPU || c == DC_CPUTIME || c == DC_MEM || c == DC_THREADS); }
+            DetailsTick();
+            return 0;
+        }
+        case LVN_ITEMCHANGED: {
+            if (g_dInRefresh) return 0;
+            NMLISTVIEW* n = (NMLISTVIEW*)nm;
+            if (!(n->uChanged & LVIF_STATE)) return 0;
+            if (n->uNewState & LVIS_SELECTED) {
+                if (n->iItem >= 0 && n->iItem < (int)g_drows.size()) {
+                    g_dSelIdx = n->iItem; g_dHasSel = true;
+                    g_dSelPid = g_drows[n->iItem]->pid; g_dSelCreate = g_drows[n->iItem]->create;
+                }
+            } else if (n->iItem == -1 || n->iItem == g_dSelIdx) { g_dHasSel = false; g_dSelIdx = -1; }
+            RECT b = BotRect(); InvalidateRect(g_main, &b, FALSE);
+            return 0;
+        }
+        case NM_RCLICK: {
+            NMITEMACTIVATE* ia = (NMITEMACTIVATE*)nm;
+            LVHITTESTINFO hti{}; hti.pt = ia->ptAction;
+            if (ListView_HitTest(g_dlist, &hti) >= 0 && hti.iItem >= 0) {
+                ListView_SetItemState(g_dlist, hti.iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                POINT p; GetCursorPos(&p); DShowContext(p);
+            }
+            return 0;
+        }
+        case LVN_KEYDOWN: {
+            WORD vk = ((NMLVKEYDOWN*)nm)->wVKey;
+            if (vk == VK_DELETE) DEndTask();
+            else if (vk == VK_F5) Refresh();
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static bool EndEnabled() {
+    if (g_tab == 5) { Proc* p = DSel(); return p && p->pid != 0; }
+    return g_selIdx >= 0 && g_selIdx < (int)g_rows.size() && g_rows[g_selIdx].kind != 0;
+}
 static RECT BtnRect(int which) {
     RECT c; GetClientRect(g_main, &c);
     int h = S(28), y = c.bottom - g_bottomH + (g_bottomH - h) / 2;
@@ -1884,13 +2371,13 @@ static void PaintMain(HDC dc, const RECT& paint) {
         MemDC m(dc, bot);
         Fill(m.dc, bot, C_CHROME);
         RECT ln = {bot.left, bot.top, bot.right, bot.top + 1}; Fill(m.dc, ln, C_LINE);
-        if (g_tab == 0) {
-            DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
+        if (g_tab == 0 || g_tab == 5) {
+            if (g_tab == 0) DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
             bool en = EndEnabled();
             DrawButton(m.dc, BtnRect(1), L"End task", en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
         }
     }
-    if (g_tab != 0) {
+    if (g_tab != 0 && g_tab != 5) {
         RECT ct = {0, g_menuH + g_tabH, c.right, c.bottom - g_bottomH};
         if (IntersectRect(&tmp, &paint, &ct)) {
             if (g_tab == 1) { MemDC m(dc, tmp); PaintPerf(m.dc, ct); }
@@ -1957,6 +2444,7 @@ static void RunDialog() {
              L"Type the name of a program, folder, document, or Internet resource, and Windows will open it for you.", 0);
 }
 static void DoCommand(int id) {
+    if (id >= IDM_D_END && id <= IDM_D_PROPS) { DetailsCommand(id); return; }
     switch (id) {
         case IDM_RUN: RunDialog(); break;
         case IDM_EXIT: DestroyWindow(g_main); break;
@@ -2118,9 +2606,9 @@ static LRESULT OnNotify(NMHDR* nm) {
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
-    if (g_tab != 0) return -1;
+    if (g_tab != 0 && g_tab != 5) return -1;
     RECT a = BtnRect(0), b = BtnRect(1);
-    if (PtInRect(&a, p)) return 0;
+    if (g_tab == 0 && PtInRect(&a, p)) return 0;
     if (PtInRect(&b, p) && EndEnabled()) return 1;
     return -1;
 }
@@ -2150,7 +2638,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             g_hdr = ListView_GetHeader(g_list);
             SetWindowSubclass(g_hdr, HeaderProc, 1, 0);
-            RebuildGdi();                                   // now also fonts + row height for the list
+            CreateDetailsList(h);
+            RebuildGdi();                                   // now also fonts + row height for the lists
             ComputeChrome();
 
             SHFILEINFOW sfi{};
@@ -2189,6 +2678,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             const RECT* nr = (const RECT*)l;
             SetWindowPos(h, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
             if (!g_simple) ApplyColumnDefaults();
+            ApplyDetailsColumns();
             Layout();
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -2200,7 +2690,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             EndPaint(h, &ps);
             return 0;
         }
-        case WM_SETFOCUS: if (g_tab == 0 && g_list) SetFocus(g_list); return 0;
+        case WM_SETFOCUS:
+            if (g_tab == 0 && g_list) SetFocus(g_list);
+            else if (g_tab == 5 && g_dlist) SetFocus(g_dlist);
+            return 0;
         case WM_TIMER:
             if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); return 0; }
             if (w == ID_TIMER) {
@@ -2208,12 +2701,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (!IsIconic(h)) Refresh();
             }
             return 0;
-        case WM_NOTIFY: return OnNotify((NMHDR*)l);
+        case WM_NOTIFY: {
+            NMHDR* nm = (NMHDR*)l;
+            if (g_dlist && nm->hwndFrom == g_dlist) return OnNotifyDetails(nm);
+            return OnNotify(nm);
+        }
         case WM_COMMAND: DoCommand((int)LOWORD(w)); return 0;
         case WM_RESOLVED: {
             std::unique_ptr<Res> r((Res*)w);
             auto it = g_procs.find(r->pid);
             if (it != g_procs.end() && it->second->create == r->create) {
+                it->second->desc = r->name;
                 if (!r->name.empty()) it->second->name = r->name;
                 it->second->icon = r->icon;
                 InvalidateRect(g_list, nullptr, FALSE);
@@ -2254,7 +2752,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 int b = g_downBtn; g_downBtn = -1; ReleaseCapture();
                 RECT br = BotRect(); InvalidateRect(h, &br, FALSE);
-                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else EndSelectedTask(); }
+                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_tab == 5) DEndTask(); else EndSelectedTask(); }
             }
             return 0;
         case WM_RBUTTONUP:
