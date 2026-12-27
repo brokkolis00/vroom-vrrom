@@ -46,6 +46,7 @@
 #include <shlobj.h>
 #include <sddl.h>
 #include <wtsapi32.h>
+#include <netlistmgr.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wmistr.h>
@@ -148,12 +149,13 @@ enum {
     IDM_D_DUMP, IDM_D_OPENLOC, IDM_D_SEARCH, IDM_D_PROPS,
     IDM_S_START, IDM_S_STOP, IDM_S_RESTART, IDM_S_OPEN, IDM_S_SEARCH, IDM_S_GOTO, IDM_S_FROMDETAILS,
     IDM_B_TOGGLE, IDM_B_OPENLOC, IDM_B_SEARCH, IDM_B_PROPS,
-    IDM_U_DISCONNECT, IDM_U_SIGNOFF, IDM_U_MANAGE
+    IDM_U_DISCONNECT, IDM_U_SIGNOFF, IDM_U_MANAGE,
+    IDM_A_OPENLOC, IDM_A_SEARCH, IDM_A_PROPS, IDM_A_DELETE
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
 static HINSTANCE g_inst;
-static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr, g_blist, g_bhdr;   // d* = Details, s* = Services, b* = Startup
+static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr, g_blist, g_bhdr, g_alist, g_ahdr;   // d=Details s=Services b=Startup a=App history
 static int  g_dpi = 96;
 static inline int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -167,6 +169,8 @@ static void DetailsEnter();
 static void ServicesTick();
 static void ServicesEnter();
 static void StartupEnter();
+static void HistoryApply();
+static void HistoryEnter();
 static void SetSimple(bool s);
 static int g_userIcon = -1;            // Users tab
 static HICON g_svcIcon = nullptr;      // Services tab gear
@@ -562,6 +566,90 @@ static void RefreshWindows() { g_wins.clear(); EnumWindows(EnumWnd, 0); }
 static double g_cpuTotal = 0, g_memPct = 0, g_diskPct = 0, g_netPct = 0;
 static ULONGLONG g_pI, g_pK, g_pU;
 
+// ---- App history: usage per app, recorded while this program runs and saved between runs ----
+struct AppUse { std::wstring name, path; ULONGLONG cpu = 0, net = 0, metered = 0; int icon = -2; };
+static std::unordered_map<std::wstring, AppUse> g_appUse;       // key = lower-case exe path
+static FILETIME g_histSince;
+static bool g_histDirty = false, g_metered = false;
+static DWORD g_mySession = 0;
+
+static std::wstring HistoryFile() {
+    wchar_t d[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, d))) return L"";
+    std::wstring dir = std::wstring(d) + L"\\TaskMgrDark";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\apphistory.tsv";
+}
+static void HistoryLoad() {
+    GetSystemTimeAsFileTime(&g_histSince);
+    ProcessIdToSessionId(GetCurrentProcessId(), &g_mySession);
+    HANDLE f = CreateFileW(HistoryFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD size = GetFileSize(f, nullptr), got = 0;
+    std::wstring x;
+    if (size != INVALID_FILE_SIZE && size >= 2 && size < (4u << 20)) {
+        x.resize(size / 2);
+        if (!ReadFile(f, &x[0], (size / 2) * 2, &got, nullptr)) got = 0;
+        x.resize(got / 2);
+    }
+    CloseHandle(f);
+    bool first = true;
+    for (size_t pos = 0; pos < x.size();) {
+        size_t end = x.find(L'\n', pos);
+        if (end == std::wstring::npos) break;
+        std::wstring line = x.substr(pos, end - pos);
+        pos = end + 1;
+        std::vector<std::wstring> c;
+        for (size_t a = 0;;) {
+            size_t t = line.find(L'\t', a);
+            c.push_back(line.substr(a, t == std::wstring::npos ? std::wstring::npos : t - a));
+            if (t == std::wstring::npos) break;
+            a = t + 1;
+        }
+        if (first) {
+            ULONGLONG v = wcstoull(c[0].c_str(), nullptr, 10);
+            if (v) { g_histSince.dwLowDateTime = (DWORD)v; g_histSince.dwHighDateTime = (DWORD)(v >> 32); }
+            first = false;
+        } else if (c.size() == 6) {
+            AppUse& u = g_appUse[c[0]];
+            u.name = c[1]; u.path = c[2];
+            u.cpu = wcstoull(c[3].c_str(), nullptr, 10); u.net = wcstoull(c[4].c_str(), nullptr, 10); u.metered = wcstoull(c[5].c_str(), nullptr, 10);
+        }
+    }
+}
+static void HistorySave() {
+    if (!g_histDirty) return;
+    std::wstring path = HistoryFile(), tmp = path + L".tmp";
+    if (path.empty()) return;
+    std::wstring x = std::to_wstring(((ULONGLONG)g_histSince.dwHighDateTime << 32) | g_histSince.dwLowDateTime) + L"\n";
+    for (auto& kv : g_appUse)
+        x += kv.first + L"\t" + kv.second.name + L"\t" + kv.second.path + L"\t" + std::to_wstring(kv.second.cpu) + L"\t" +
+             std::to_wstring(kv.second.net) + L"\t" + std::to_wstring(kv.second.metered) + L"\n";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0, bytes = (DWORD)(x.size() * sizeof(wchar_t));
+    bool ok = WriteFile(f, x.data(), bytes, &w, nullptr) && w == bytes;
+    CloseHandle(f);
+    if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) g_histDirty = false;
+}
+static void HistoryAdd(const Proc* p, ULONGLONG cpu, ULONGLONG net) {
+    if (p->session != g_mySession || (!cpu && !net)) return;
+    AppUse& u = g_appUse[p->key];
+    if (u.name != p->name) u.name = p->name;
+    if (u.path.empty()) u.path = p->path;
+    u.cpu += cpu; u.net += net;
+    if (g_metered) u.metered += net;
+    g_histDirty = true;
+}
+static void UpdateMetered() {       // is the current internet connection marked as metered?
+    static const GUID clsid = {0xDCB00C01, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
+    static const GUID iid = {0xDCB00008, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
+    static INetworkCostManager* m = nullptr;
+    if (!m && FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_ALL, iid, (void**)&m))) { m = nullptr; return; }
+    DWORD cost = 0;
+    if (SUCCEEDED(m->GetCost(&cost, nullptr))) g_metered = (cost & (NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE)) != 0;
+}
+
 static void Sample() {
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     double dt = g_prevQpc ? (double)(now.QuadPart - g_prevQpc) / (double)g_qpcFreq : 1.0;
@@ -593,6 +681,9 @@ static void Sample() {
             ULONGLONG io = (ULONGLONG)(s->ReadTransferCount.QuadPart + s->WriteTransferCount.QuadPart);
             auto it = g_procs.find(pid);
             if (it != g_procs.end() && it->second->create != s->CreateTime.QuadPart) { g_procs.erase(it); it = g_procs.end(); }
+            static bool sampledOnce = false;
+            ULONGLONG histCpu = it != g_procs.end() ? (cur >= it->second->cpuPrev ? cur - it->second->cpuPrev : 0)
+                                                    : (sampledOnce ? cur : 0);
             Proc* pr; bool isNew = (it == g_procs.end());
             if (isNew) {
                 auto up = std::make_unique<Proc>();
@@ -628,6 +719,8 @@ static void Sample() {
             }
             auto nit = g_netTmp.find(pid);
             pr->net = nit == g_netTmp.end() ? 0.0 : (double)nit->second * 8.0 / dt / 1e6;
+            HistoryAdd(pr, histCpu, nit == g_netTmp.end() ? 0 : nit->second);
+            if (!s->NextEntryOffset) sampledOnce = true;
             pr->mem = (ULONGLONG)s->WorkingSetPrivateSize.QuadPart;
             if (!pr->mem) pr->mem = (ULONGLONG)s->WorkingSetSize;
             pr->seen = true; pr->hasWin = false; pr->hung = false;
@@ -1244,6 +1337,7 @@ static void Refresh() {
     else if (g_tab == 1) PerfTick();
     else if (g_tab == 5) DetailsTick();
     else if (g_tab == 6) ServicesTick();
+    else if (g_tab == 2) HistoryApply();
 }
 static void Rebuild() { BuildRows(); ApplyRows(); }
 
@@ -1435,6 +1529,12 @@ static void RebuildGdi() {
         HIMAGELIST old = ListView_SetImageList(g_blist, il, LVSIL_SMALL);
         if (old) ImageList_Destroy(old);
     }
+    if (g_alist) {
+        SendMessageW(g_alist, WM_SETFONT, (WPARAM)g_font, TRUE);
+        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
+        HIMAGELIST old = ListView_SetImageList(g_alist, il, LVSIL_SMALL);
+        if (old) ImageList_Destroy(old);
+    }
 }
 
 // -------------------------------------------------------------- dark mode ----
@@ -1495,6 +1595,11 @@ static void Layout() {
         MoveWindow(g_blist, 0, top + S(26), c.right, bh, TRUE);
         SendMessageW(g_blist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, bh));
     }
+    if (g_alist) {                       // two text lines above
+        int ah = std::max(0, h - S(46));
+        MoveWindow(g_alist, 0, top + S(46), c.right, ah, TRUE);
+        SendMessageW(g_alist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, ah));
+    }
     if (g_simple) ListView_SetColumnWidth(g_list, 0, std::max(100, (int)c.right - GetSystemMetrics(SM_CXVSCROLL)));
 }
 static void ApplyColumnDefaults() {
@@ -1507,6 +1612,7 @@ static void SetTab(int t) {
     ShowWindow(g_dlist, t == 5 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_slist, t == 6 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_blist, t == 3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_alist, t == 2 ? SW_SHOW : SW_HIDE);
     if (t == 0 || t == 4) {          // Processes and Users share one list
         g_inRefresh = true; ListView_SetItemState(g_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED); g_inRefresh = false;
         g_sel.has = false; g_selIdx = -1;
@@ -1519,6 +1625,7 @@ static void SetTab(int t) {
     else if (t == 5) { RefreshWindows(); DetailsEnter(); SetFocus(g_dlist); }
     else if (t == 6) { ServicesEnter(); SetFocus(g_slist); }
     else if (t == 3) { StartupEnter(); SetFocus(g_blist); }
+    else if (t == 2) { HistoryEnter(); SetFocus(g_alist); }
     InvalidateRect(g_main, nullptr, FALSE);
 }
 static void SetSimple(bool s) {
@@ -2744,6 +2851,215 @@ static LRESULT OnNotifyStartup(NMHDR* nm) {
     return 0;
 }
 
+// =============================================================================
+//  APP HISTORY TAB
+// =============================================================================
+enum { AH_NAME, AH_CPU, AH_NET, AH_METERED, AH_N };
+static const wchar_t* kACols[AH_N] = {L"Name", L"CPU time", L"Network", L"Metered network"};
+static const int kAColW[AH_N] = {340, 130, 130, 170};
+static bool ARight(int c) { return c != AH_NAME; }
+
+static std::vector<std::pair<std::wstring, AppUse*>> g_arows;      // key + entry
+static int g_aSortCol = AH_CPU; static bool g_aSortAsc = false;
+static int g_aSelIdx = -1; static bool g_aInRefresh = false, g_aCurSel = false;
+static std::wstring g_aSelKey;
+
+static AppUse* ASel() { return (g_aSelIdx >= 0 && g_aSelIdx < (int)g_arows.size()) ? g_arows[g_aSelIdx].second : nullptr; }
+
+static void HistoryApply() {
+    g_arows.clear();
+    for (auto& kv : g_appUse) g_arows.push_back({kv.first, &kv.second});
+    std::sort(g_arows.begin(), g_arows.end(), [](const std::pair<std::wstring, AppUse*>& x, const std::pair<std::wstring, AppUse*>& y) {
+        const AppUse &a = *x.second, &b = *y.second;
+        auto cmp = [](ULONGLONG p, ULONGLONG q) { return p < q ? -1 : p > q ? 1 : 0; };
+        int c = 0;
+        switch (g_aSortCol) {
+            case AH_NAME: c = _wcsicmp(a.name.c_str(), b.name.c_str()); break;
+            case AH_CPU: c = cmp(a.cpu / 10000000ull, b.cpu / 10000000ull); break;
+            case AH_NET: c = cmp(a.net, b.net); break;
+            case AH_METERED: c = cmp(a.metered, b.metered); break;
+        }
+        if (!g_aSortAsc) c = -c;
+        if (c) return c < 0;
+        int n = _wcsicmp(a.name.c_str(), b.name.c_str());
+        return n ? n < 0 : x.first < y.first;
+    });
+    g_aInRefresh = true;
+    ListView_SetItemCountEx(g_alist, (int)g_arows.size(), LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+    int found = -1;
+    if (!g_aSelKey.empty()) for (int i = 0; i < (int)g_arows.size(); i++) if (g_arows[i].first == g_aSelKey) { found = i; break; }
+    if (found != g_aSelIdx) {
+        ListView_SetItemState(g_alist, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        if (found >= 0) ListView_SetItemState(g_alist, found, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    g_aSelIdx = found;
+    g_aInRefresh = false;
+    InvalidateRect(g_alist, nullptr, FALSE);
+    if (g_ahdr) InvalidateRect(g_ahdr, nullptr, FALSE);
+}
+static void HistoryEnter() { HistoryApply(); InvalidateRect(g_main, nullptr, FALSE); }
+
+static void ACellText(const AppUse& u, int col, wchar_t* b, int n) {
+    b[0] = 0;
+    switch (col) {
+        case AH_NAME: lstrcpynW(b, u.name.c_str(), n); break;
+        case AH_CPU: { ULONGLONG t = u.cpu / 10000000ull; swprintf(b, n, L"%llu:%02llu:%02llu", t / 3600, (t / 60) % 60, t % 60); break; }
+        case AH_NET: swprintf(b, n, L"%.1f MB", (double)u.net / 1048576.0); break;
+        case AH_METERED: swprintf(b, n, L"%.1f MB", (double)u.metered / 1048576.0); break;
+    }
+}
+static void DrawACell(NMLVCUSTOMDRAW* cd) {
+    HDC dc = cd->nmcd.hdc;
+    int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
+    if (idx < 0 || idx >= (int)g_arows.size() || col < 0 || col >= AH_N) return;
+    RECT hr;
+    if (!Header_GetItemRect(g_ahdr, col, &hr)) return;
+    POINT o = {0, 0}; MapWindowPoints(g_ahdr, g_alist, &o, 1);
+    RECT ir;
+    if (!ListView_GetItemRect(g_alist, idx, &ir, LVIR_BOUNDS)) return;
+    RECT rc = {hr.left + o.x, ir.top, hr.right + o.x, ir.bottom};
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    AppUse& u = *g_arows[idx].second;
+    Fill(dc, rc, g_aCurSel ? C_SEL : C_LIST);
+    COLORREF fg = g_aCurSel ? RGB(255, 255, 255) : C_TEXT;
+    wchar_t buf[300];
+    ACellText(u, col, buf, 300);
+    RECT tr = rc;
+    if (ARight(col)) { tr.right -= S(10); Txt(dc, buf, tr, DT_VCENTER | DT_RIGHT, fg, g_font); return; }
+    tr.left += S(8);
+    if (u.icon == -2) {                                  // looked up once, when first drawn
+        SHFILEINFOW sfi{};
+        u.icon = (!u.path.empty() && SHGetFileInfoW(u.path.c_str(), 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) ? sfi.iIcon : -1;
+    }
+    int cy = (rc.top + rc.bottom) / 2;
+    if (g_sysIL) ImageList_DrawEx(g_sysIL, u.icon >= 0 ? u.icon : g_genericIcon, dc, tr.left, cy - g_iconPx / 2, g_iconPx, g_iconPx,
+                                  CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+    tr.left += g_iconPx + S(6);
+    Txt(dc, buf, tr, DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS, fg, g_font);
+}
+static LRESULT HistoryCustomDraw(NMLVCUSTOMDRAW* cd) {
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT:
+            g_aCurSel = (ListView_GetItemState(g_alist, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+            return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: DrawACell(cd); return CDRF_SKIPDEFAULT;
+    }
+    return CDRF_DODEFAULT;
+}
+static PlainHdr g_aHdrCfg;
+static void ApplyHistoryColumns() {
+    if (!g_alist) return;
+    for (int i = 0; i < AH_N; i++) ListView_SetColumnWidth(g_alist, i, S(kAColW[i]));
+}
+static void CreateHistoryList(HWND parent) {
+    g_alist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
+                              LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
+    DarkWindow(g_alist);
+    SetWindowTheme(g_alist, L"DarkMode_Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(g_alist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(g_alist, C_LIST);
+    ListView_SetTextBkColor(g_alist, C_LIST);
+    ListView_SetTextColor(g_alist, C_TEXT);
+    for (int i = 0; i < AH_N; i++) {
+        LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
+        c.pszText = (LPWSTR)kACols[i]; c.cx = S(kAColW[i]); c.iSubItem = i; c.fmt = ARight(i) ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        ListView_InsertColumn(g_alist, i, &c);
+    }
+    g_ahdr = ListView_GetHeader(g_alist);
+    g_aHdrCfg = {kACols, AH_N, ARight, &g_aSortCol, &g_aSortAsc, -1};
+    SetWindowSubclass(g_ahdr, PlainHeaderProc, 5, (DWORD_PTR)&g_aHdrCfg);
+}
+static void HistoryDelete() {
+    if (MessageBoxW(g_main, L"Delete the recorded usage history?", L"Task Manager", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    g_arows.clear(); g_aSelIdx = -1; g_aSelKey.clear();
+    g_appUse.clear();
+    GetSystemTimeAsFileTime(&g_histSince);
+    g_histDirty = true;
+    HistorySave();
+    HistoryEnter();
+}
+static std::wstring HistorySinceText() {
+    FILETIME local; SYSTEMTIME st; wchar_t d[64] = L"";
+    FileTimeToLocalFileTime(&g_histSince, &local);
+    FileTimeToSystemTime(&local, &st);
+    GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, d, 64);
+    return std::wstring(L"Resource usage since ") + d + L" for current user account.";
+}
+static void HistoryCommand(int id) {
+    if (id == IDM_A_DELETE) { HistoryDelete(); return; }
+    AppUse* u = ASel();
+    if (!u) return;
+    if (id == IDM_A_OPENLOC && !u->path.empty()) {
+        std::wstring a = L"/select,\"" + u->path + L"\"";
+        ShellExecuteW(g_main, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOW);
+    } else if (id == IDM_A_SEARCH) {
+        std::wstring q = L"https://www.bing.com/search?q=";
+        for (wchar_t ch : u->name) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
+        ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+    } else if (id == IDM_A_PROPS && !u->path.empty()) {
+        SHELLEXECUTEINFOW sei{sizeof sei};
+        sei.fMask = SEE_MASK_INVOKEIDLIST; sei.hwnd = g_main; sei.lpVerb = L"properties";
+        sei.lpFile = u->path.c_str(); sei.nShow = SW_SHOW;
+        ShellExecuteExW(&sei);
+    }
+}
+static void AShowContext(POINT screen) {
+    AppUse* u = ASel();
+    HMENU m = CreatePopupMenu();
+    if (u) {
+        UINT f = u->path.empty() ? MF_GRAYED : 0;
+        AppendMenuW(m, MF_STRING | f, IDM_A_OPENLOC, L"Open file location");
+        AppendMenuW(m, MF_STRING, IDM_A_SEARCH, L"Search online");
+        AppendMenuW(m, MF_STRING | f, IDM_A_PROPS, L"Properties");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(m, MF_STRING, IDM_A_DELETE, L"Delete usage history");
+    int cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, screen.x, screen.y, 0, g_main, nullptr);
+    DestroyMenu(m);
+    if (cmd) DoCommand(cmd);
+}
+static LRESULT OnNotifyHistory(NMHDR* nm) {
+    switch (nm->code) {
+        case NM_CUSTOMDRAW: return HistoryCustomDraw((NMLVCUSTOMDRAW*)nm);
+        case LVN_GETDISPINFOW: {
+            NMLVDISPINFOW* di = (NMLVDISPINFOW*)nm;
+            if ((di->item.mask & LVIF_TEXT) && di->item.iItem >= 0 && di->item.iItem < (int)g_arows.size())
+                ACellText(*g_arows[di->item.iItem].second, di->item.iSubItem, di->item.pszText, di->item.cchTextMax);
+            return 0;
+        }
+        case LVN_ODFINDITEMW: return -1;
+        case LVN_COLUMNCLICK: {
+            int c = ((NMLISTVIEW*)nm)->iSubItem;
+            if (c == g_aSortCol) g_aSortAsc = !g_aSortAsc; else { g_aSortCol = c; g_aSortAsc = c == AH_NAME; }
+            HistoryApply();
+            return 0;
+        }
+        case LVN_ITEMCHANGED: {
+            if (g_aInRefresh) return 0;
+            NMLISTVIEW* n = (NMLISTVIEW*)nm;
+            if (!(n->uChanged & LVIF_STATE)) return 0;
+            if (n->uNewState & LVIS_SELECTED) {
+                if (n->iItem >= 0 && n->iItem < (int)g_arows.size()) { g_aSelIdx = n->iItem; g_aSelKey = g_arows[n->iItem].first; }
+            } else if (n->iItem == -1 || n->iItem == g_aSelIdx) { g_aSelIdx = -1; g_aSelKey.clear(); }
+            return 0;
+        }
+        case NM_RCLICK: {
+            NMITEMACTIVATE* ia = (NMITEMACTIVATE*)nm;
+            LVHITTESTINFO hti{}; hti.pt = ia->ptAction;
+            if (ListView_HitTest(g_alist, &hti) >= 0 && hti.iItem >= 0)
+                ListView_SetItemState(g_alist, hti.iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            POINT p; GetCursorPos(&p); AShowContext(p);
+            return 0;
+        }
+        case LVN_KEYDOWN:
+            if (((NMLVKEYDOWN*)nm)->wVKey == VK_F5) Refresh();
+            return 0;
+    }
+    return 0;
+}
+
 static RECT BtnRect(int which) {
     RECT c; GetClientRect(g_main, &c);
     int h = S(28), y = c.bottom - g_bottomH + (g_bottomH - h) / 2;
@@ -3223,9 +3539,10 @@ static void PaintMain(HDC dc, const RECT& paint) {
         MemDC m(dc, bot);
         Fill(m.dc, bot, C_CHROME);
         RECT ln = {bot.left, bot.top, bot.right, bot.top + 1}; Fill(m.dc, ln, C_LINE);
-        if (g_tab == 0 || g_tab == 3 || g_tab == 4 || g_tab == 5 || g_tab == 6) {
+        if (g_tab != 1) {
             if (g_tab == 0) DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
             if (g_tab == 6) DrawButton(m.dc, BtnRect(1), L"Open Services", true, g_hotBtn == 1, g_downBtn == 1, -1);
+            else if (g_tab == 2) DrawButton(m.dc, BtnRect(1), L"Delete history", true, g_hotBtn == 1, g_downBtn == 1, -1);
             else if (g_tab == 3) {
                 Startup* su = BSel();
                 DrawButton(m.dc, BtnRect(1), su && !su->enabled ? L"Enable" : L"Disable", su != nullptr, su && g_hotBtn == 1, su && g_downBtn == 1, -1);
@@ -3241,6 +3558,16 @@ static void PaintMain(HDC dc, const RECT& paint) {
         RECT ct = {0, g_menuH + g_tabH, c.right, c.bottom - g_bottomH};
         if (IntersectRect(&tmp, &paint, &ct)) {
             if (g_tab == 1) { MemDC m(dc, tmp); PaintPerf(m.dc, ct); }
+            else if (g_tab == 2) {
+                RECT st = {0, ct.top, c.right, ct.top + S(46)};
+                MemDC m(dc, st);
+                Fill(m.dc, st, C_CHROME);
+                RECT a = {S(14), st.top + S(3), st.right - S(10), st.top + S(23)};
+                Txt(m.dc, HistorySinceText().c_str(), a, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_TEXT, g_font);
+                RECT b = {S(14), st.top + S(23), st.right - S(10), st.top + S(43)};
+                Txt(m.dc, L"Recorded only from what this program has seen. It doesn't include Windows' own history.", b,
+                    DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_DIM, g_font);
+            }
             else if (g_tab == 3) {
                 RECT st = {0, ct.top, c.right, ct.top + S(26)};
                 MemDC m(dc, st);
@@ -3330,6 +3657,7 @@ static void DoCommand(int id) {
     if (id >= IDM_D_END && id <= IDM_D_PROPS) { DetailsCommand(id); return; }
     if (id >= IDM_S_START && id <= IDM_S_FROMDETAILS) { ServicesCommand(id); return; }
     if (id >= IDM_B_TOGGLE && id <= IDM_B_PROPS) { StartupCommand(id); return; }
+    if (id >= IDM_A_OPENLOC && id <= IDM_A_DELETE) { HistoryCommand(id); return; }
     switch (id) {
         case IDM_RUN: RunDialog(); break;
         case IDM_EXIT: DestroyWindow(g_main); break;
@@ -3499,10 +3827,10 @@ static LRESULT OnNotify(NMHDR* nm) {
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
-    if (g_tab != 0 && g_tab != 3 && g_tab != 4 && g_tab != 5 && g_tab != 6) return -1;
+    if (g_tab == 1) return -1;
     RECT a = BtnRect(0), b = BtnRect(1);
     if (g_tab == 0 && PtInRect(&a, p)) return 0;
-    if (PtInRect(&b, p) && (g_tab == 6 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
+    if (PtInRect(&b, p) && (g_tab == 6 || g_tab == 2 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
     return -1;
 }
 
@@ -3534,6 +3862,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             CreateDetailsList(h);
             CreateServicesList(h);
             CreateStartupList(h);
+            CreateHistoryList(h);
             RebuildGdi();                                   // now also fonts + row height for the lists
             ComputeChrome();
 
@@ -3550,6 +3879,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 ExtractIconExW((std::wstring(sd, len) + L"\\filemgmt.dll").c_str(), 0, &g_svcIcon, nullptr, 1);
             }
 
+            HistoryLoad();
+            UpdateMetered();
             InitDisks();
             SetTimer(h, ID_TIMER_ETW, 60, nullptr);          // start network tracing after the window is up
             g_worker = std::thread(WorkerMain);
@@ -3583,6 +3914,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             ApplyDetailsColumns();
             ApplyServicesColumns();
             ApplyStartupColumns();
+            ApplyHistoryColumns();
             Layout();
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -3599,12 +3931,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (g_tab == 5 && g_dlist) SetFocus(g_dlist);
             else if (g_tab == 6 && g_slist) SetFocus(g_slist);
             else if (g_tab == 3 && g_blist) SetFocus(g_blist);
+            else if (g_tab == 2 && g_alist) SetFocus(g_alist);
             return 0;
         case WM_TIMER:
             if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); return 0; }
             if (w == ID_TIMER) {
                 if (g_firstTick) { g_firstTick = false; if (!g_paused) SetTimer(h, ID_TIMER, g_interval, nullptr); }
                 if (!IsIconic(h)) Refresh();
+                static ULONGLONG lastSave = GetTickCount64();
+                if (GetTickCount64() - lastSave > 60000) { lastSave = GetTickCount64(); UpdateMetered(); HistorySave(); }
             }
             return 0;
         case WM_NOTIFY: {
@@ -3612,6 +3947,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_dlist && nm->hwndFrom == g_dlist) return OnNotifyDetails(nm);
             if (g_slist && nm->hwndFrom == g_slist) return OnNotifyServices(nm);
             if (g_blist && nm->hwndFrom == g_blist) return OnNotifyStartup(nm);
+            if (g_alist && nm->hwndFrom == g_alist) return OnNotifyHistory(nm);
             return OnNotify(nm);
         }
         case WM_COMMAND: DoCommand((int)LOWORD(w)); return 0;
@@ -3665,14 +4001,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 int b = g_downBtn; g_downBtn = -1; ReleaseCapture();
                 RECT br = BotRect(); InvalidateRect(h, &br, FALSE);
-                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_tab == 5) DEndTask(); else if (g_tab == 6) OpenServicesMsc(); else if (g_tab == 3) StartupToggle(); else EndSelectedTask(); }
+                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_tab == 5) DEndTask(); else if (g_tab == 6) OpenServicesMsc(); else if (g_tab == 3) StartupToggle(); else if (g_tab == 2) HistoryDelete(); else EndSelectedTask(); }
             }
             return 0;
         case WM_RBUTTONUP:
             if (g_tab == 1) PerfContext({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
             return 0;
+        case WM_ENDSESSION:
+            if (w) { Sample(); HistorySave(); }
+            return 0;
         case WM_DESTROY:
             KillTimer(h, ID_TIMER);
+            Sample();                      // pick up usage since the last refresh (e.g. while minimized)
+            HistorySave();
             PerfShutdown();
             StopEtw();
             { std::lock_guard<std::mutex> lk(g_qm); g_quit = true; }
