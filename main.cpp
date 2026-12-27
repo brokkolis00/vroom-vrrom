@@ -191,6 +191,7 @@ static bool g_topmost = false, g_simple = false;
 static UINT g_interval = 1000;
 static bool g_paused = false, g_firstTick = true, g_timerSuspended = false;
 static bool g_groupByType = true;              // View > Group by type (Processes tab)
+static bool g_groupPref = true;                // the user's menu choice; sorting by another column ungroups for a while
 static bool g_summary = false;                 // Performance tab 'graph summary' (small) view
 static RECT g_savedRc = {0, 0, 0, 0};
 static int  g_speedCmd = IDM_SPEED_NORMAL;
@@ -1250,7 +1251,8 @@ static void BuildRows() {
         appRows.push_back(r);
     }
     g_expandAllPending = false;
-    std::sort(appRows.begin(), appRows.end(), RowLess);
+    if (g_simple) std::sort(appRows.begin(), appRows.end(), [](const Row& a, const Row& b) { return _wcsicmp(a.p->name.c_str(), b.p->name.c_str()) < 0; });
+    else std::sort(appRows.begin(), appRows.end(), RowLess);
 
     if (g_simple) {
         for (auto& r : appRows) if (r.p->pid != GetCurrentProcessId()) g_rows.push_back(r);
@@ -1498,7 +1500,7 @@ static LRESULT CALLBACK HeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
         case HDM_LAYOUT: {
             LRESULT r = DefSubclassProc(h, m, w, l);
             HDLAYOUT* hl = (HDLAYOUT*)l;
-            if (hl && hl->pwpos && hl->prc) { hl->pwpos->cy = g_hdrH; hl->prc->top = hl->pwpos->y + g_hdrH; }
+            if (hl && hl->pwpos && hl->prc) { int hh = g_simple ? 0 : g_hdrH; hl->pwpos->cy = hh; hl->prc->top = hl->pwpos->y + hh; }
             return r;
         }
         case WM_MOUSEMOVE: {
@@ -3752,7 +3754,7 @@ static void DoCommand(int id) {
         case IDM_SUMMARY: ToggleSummary(); break;
         case IDM_ENDTASK: EndSelectedTask(); break;
         case IDM_SWITCH: SwitchToApp(); break;
-        case IDM_GROUPTYPE: g_groupByType = !g_groupByType; if (g_tab == 0) Rebuild(); break;
+        case IDM_GROUPTYPE: g_groupByType = g_groupPref = !g_groupByType; if (g_tab == 0) Rebuild(); break;
         case IDM_TOGGLE: ToggleRow(g_selIdx); break;
         case IDM_OPENLOC:
             if (EndEnabled() && !g_rows[g_selIdx].p->path.empty()) {
@@ -3861,7 +3863,9 @@ static LRESULT OnNotify(NMHDR* nm) {
         case LVN_ODFINDITEMW: return -1;
         case LVN_COLUMNCLICK: {
             int c = ((NMLISTVIEW*)nm)->iSubItem;
+            if (g_simple) return 0;
             if (c == g_sortCol) g_sortAsc = !g_sortAsc; else { g_sortCol = c; g_sortAsc = c <= 1; }
+            if (g_tab == 0) g_groupByType = g_groupPref && c == 0;
             Rebuild();
             return 0;
         }
