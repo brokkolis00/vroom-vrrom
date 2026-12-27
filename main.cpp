@@ -45,6 +45,7 @@
 #include <dbghelp.h>
 #include <shlobj.h>
 #include <sddl.h>
+#include <wtsapi32.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wmistr.h>
@@ -84,6 +85,7 @@
 #pragma comment(lib, "pdh.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "wtsapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(linker, "/MANIFESTUAC:\"level='highestAvailable' uiAccess='false'\"")
 
@@ -145,7 +147,8 @@ enum {
     IDM_D_END, IDM_D_TREE, IDM_D_PRI0, IDM_D_PRI1, IDM_D_PRI2, IDM_D_PRI3, IDM_D_PRI4, IDM_D_PRI5,
     IDM_D_DUMP, IDM_D_OPENLOC, IDM_D_SEARCH, IDM_D_PROPS,
     IDM_S_START, IDM_S_STOP, IDM_S_RESTART, IDM_S_OPEN, IDM_S_SEARCH, IDM_S_GOTO, IDM_S_FROMDETAILS,
-    IDM_B_TOGGLE, IDM_B_OPENLOC, IDM_B_SEARCH, IDM_B_PROPS
+    IDM_B_TOGGLE, IDM_B_OPENLOC, IDM_B_SEARCH, IDM_B_PROPS,
+    IDM_U_DISCONNECT, IDM_U_SIGNOFF, IDM_U_MANAGE
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
@@ -164,6 +167,9 @@ static void DetailsEnter();
 static void ServicesTick();
 static void ServicesEnter();
 static void StartupEnter();
+static void SetSimple(bool s);
+static int g_userIcon = -1;            // Users tab
+static HICON g_svcIcon = nullptr;      // Services tab gear
 static void SetTab(int t);
 
 static const wchar_t* kMenus[] = {L"File", L"Options", L"View"};
@@ -275,7 +281,7 @@ struct Row {
     uint8_t kind = 0;      // 0 group header, 1 app, 2 process, 3 child of app
     uint8_t group = 0;
     bool expandable = false, expanded = false, hung = false;
-    int count = 1, aux = 0;
+    int count = 1, aux = 0, user = -1;
     Proc* p = nullptr;
     double cpu = 0, disk = 0, net = 0;
     ULONGLONG mem = 0;
@@ -1057,8 +1063,66 @@ static Row MakeRow(uint8_t kind, Proc* p) {
     return r;
 }
 
+// ---- Users tab rows: one expandable row per signed-in user (kind 4) with their processes (kind 3) ----
+struct UserSess { DWORD id; std::wstring name; bool disconnected; };
+static std::vector<UserSess> g_users;
+static std::unordered_set<DWORD> g_userExpanded;
+
+static void BuildUserRows() {
+    g_users.clear();
+    WTS_SESSION_INFOW* si = nullptr; DWORD n = 0;
+    if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &si, &n)) {
+        for (DWORD i = 0; i < n; i++) {
+            if (si[i].SessionId == 0) continue;                       // services session
+            LPWSTR name = nullptr; DWORD bytes = 0;
+            if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, si[i].SessionId, WTSUserName, &name, &bytes)) {
+                if (name && name[0]) g_users.push_back({si[i].SessionId, name, si[i].State == WTSDisconnected});
+                WTSFreeMemory(name);
+            }
+        }
+        WTSFreeMemory(si);
+    }
+    std::vector<Row> urows;
+    for (int i = 0; i < (int)g_users.size(); i++) {
+        Row r; r.kind = 4; r.user = i; r.aux = (int)g_users[i].id; r.count = 0; r.expandable = true;
+        for (auto& kv : g_procs) {
+            Proc* p = kv.second.get();
+            if (p->session != g_users[i].id) continue;
+            r.count++; r.cpu += p->cpu; r.mem += p->mem; r.disk += p->disk; r.net += p->net;
+        }
+        r.cpu = std::min(100.0, r.cpu);
+        if (g_expandAllPending) g_userExpanded.insert(g_users[i].id);
+        r.expanded = g_userExpanded.count(g_users[i].id) > 0;
+        urows.push_back(r);
+    }
+    g_expandAllPending = false;
+    std::sort(urows.begin(), urows.end(), [](const Row& a, const Row& b) {
+        auto cmp = [](double x, double y) { return x < y ? -1 : x > y ? 1 : 0; };
+        int c = 0;
+        switch (g_sortCol) {
+            case 0: c = _wcsicmp(g_users[a.user].name.c_str(), g_users[b.user].name.c_str()); break;
+            case 1: c = (int)g_users[a.user].disconnected - (int)g_users[b.user].disconnected; break;
+            case 2: c = cmp(a.cpu, b.cpu); break;
+            case 3: c = cmp((double)a.mem, (double)b.mem); break;
+            case 4: c = cmp(a.disk, b.disk); break;
+            case 5: c = cmp(a.net, b.net); break;
+        }
+        if (!g_sortAsc) c = -c;
+        return c ? c < 0 : a.aux < b.aux;
+    });
+    for (auto& u : urows) {
+        g_rows.push_back(u);
+        if (!u.expanded) continue;
+        std::vector<Row> kids;
+        for (auto& kv : g_procs) if (kv.second->session == (DWORD)u.aux) kids.push_back(MakeRow(3, kv.second.get()));
+        std::sort(kids.begin(), kids.end(), RowLess);
+        for (auto& k : kids) g_rows.push_back(k);
+    }
+}
+
 static void BuildRows() {
     g_rows.clear();
+    if (g_tab == 4) { BuildUserRows(); return; }
     struct App { Proc* rep; std::vector<Proc*> procs; };
     static std::vector<App> apps; apps.clear();
     static std::unordered_map<std::wstring, int> appIdx; appIdx.clear();
@@ -1128,13 +1192,14 @@ static int g_selIdx = -1;
 static bool g_inRefresh = false;
 static void SetSelFromRow(const Row& r) {
     g_sel.has = true; g_sel.kind = r.kind; g_sel.group = r.group;
-    g_sel.pid = r.p ? r.p->pid : 0;
+    g_sel.pid = r.kind == 4 ? (DWORD)r.aux : r.p ? r.p->pid : 0;
     g_sel.key = (r.kind == 1 && r.p) ? r.p->key : std::wstring();
 }
 static bool MatchSel(const Row& r) {
     if (r.kind != g_sel.kind) return false;
     if (r.kind == 0) return r.group == g_sel.group;
     if (r.kind == 1) return r.p->key == g_sel.key;
+    if (r.kind == 4) return (DWORD)r.aux == g_sel.pid;
     return r.p->pid == g_sel.pid;
 }
 static RECT BotRect() { RECT c; GetClientRect(g_main, &c); RECT r = {0, c.bottom - g_bottomH, c.right, c.bottom}; return r; }
@@ -1161,7 +1226,7 @@ static void ApplyRows() {
     for (const Row& r : g_rows) {
         mix((uint64_t)r.kind | ((uint64_t)r.group << 8) | ((uint64_t)r.count << 16) |
             ((uint64_t)(r.hung ? 1 : 0) << 40) | ((uint64_t)(r.expanded ? 1 : 0) << 41));
-        mix(r.p ? r.p->pid : 0);
+        mix(r.p ? r.p->pid : 0); mix((uint64_t)r.aux);
         mix((uint64_t)(r.cpu * 10.0 + 0.5)); mix((r.mem * 10) >> 20);
         mix((uint64_t)(r.disk * 10.0 + 0.5)); mix((uint64_t)(r.net * 10.0 + 0.5));
     }
@@ -1175,7 +1240,7 @@ static void ApplyRows() {
 }
 static void Refresh() {
     Sample();
-    if (g_tab == 0) { BuildRows(); ApplyRows(); }          // hidden tabs cost nothing
+    if (g_tab == 0 || g_tab == 4) { BuildRows(); ApplyRows(); }          // hidden tabs cost nothing
     else if (g_tab == 1) PerfTick();
     else if (g_tab == 5) DetailsTick();
     else if (g_tab == 6) ServicesTick();
@@ -1188,10 +1253,14 @@ static void CellText(const Row& r, int col, wchar_t* b, int n) {
     if (r.kind == 0) { if (col == 0) swprintf(b, n, L"%ls (%d)", kGroupName[r.group], r.count); return; }
     switch (col) {
         case 0:
-            if (r.kind == 1 && r.count > 1) swprintf(b, n, L"%ls (%d)", r.p->name.c_str(), r.count);
+            if (r.kind == 4) swprintf(b, n, L"%ls (%d)", g_users[r.user].name.c_str(), r.count);
+            else if (r.kind == 1 && r.count > 1) swprintf(b, n, L"%ls (%d)", r.p->name.c_str(), r.count);
             else lstrcpynW(b, r.p->name.c_str(), n);
             break;
-        case 1: if (r.hung) lstrcpynW(b, L"Not responding", n); break;
+        case 1:
+            if (r.kind == 4) { if (g_users[r.user].disconnected) lstrcpynW(b, L"Disconnected", n); }
+            else if (r.hung) lstrcpynW(b, L"Not responding", n);
+            break;
         case 2: if (r.cpu < 0.05) lstrcpynW(b, L"0%", n); else swprintf(b, n, L"%.1f%%", r.cpu); break;
         case 3: { double mb = (double)r.mem / 1048576.0;
                   if (mb < 1024.0) swprintf(b, n, L"%.1f MB", mb); else swprintf(b, n, L"%.2f GB", mb / 1024.0); break; }
@@ -1202,6 +1271,7 @@ static void CellText(const Row& r, int col, wchar_t* b, int n) {
 
 // ------------------------------------------------------ list cell painting ----
 static bool g_curSel = false;
+static int RowLevel(const Row& r) { return (r.kind == 0 || r.kind == 4) ? 0 : (r.kind == 3 && g_tab != 4) ? 2 : 1; }
 static void DrawCell(NMLVCUSTOMDRAW* cd) {
     HDC dc = cd->nmcd.hdc;
     int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
@@ -1226,7 +1296,7 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
     wchar_t buf[160];
 
     if (col == 0) {
-        int lvl = r.kind == 0 ? 0 : (r.kind == 3 ? 2 : 1);
+        int lvl = RowLevel(r);
         int x = rc.left + S(6) + lvl * S(18);
         int cy = (rc.top + rc.bottom) / 2;
         if (r.expandable) {
@@ -1236,7 +1306,7 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
         }
         x += S(18);
         if (r.kind != 0) {
-            int ic = r.p->icon >= 0 ? r.p->icon : g_genericIcon;
+            int ic = r.kind == 4 ? (g_userIcon >= 0 ? g_userIcon : g_genericIcon) : r.p->icon >= 0 ? r.p->icon : g_genericIcon;
             if (g_sysIL) ImageList_DrawEx(g_sysIL, ic, dc, x, cy - g_iconPx / 2, g_iconPx, g_iconPx, CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
             x += g_iconPx + S(6);
         }
@@ -1284,7 +1354,7 @@ static void PaintHeader(HWND h, HDC dc) {
             Txt(dc, kCols[i], nr, DT_RIGHT | DT_VCENTER, i == g_hdrHot ? C_TEXT : C_DIM, g_font);
         } else {
             RECT nr = {ir.left + S(6), cr.bottom - S(24), ir.right - S(4), cr.bottom - S(4)};
-            Txt(dc, kCols[i], nr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, i == g_hdrHot ? C_TEXT : C_DIM, g_font);
+            Txt(dc, (i == 0 && g_tab == 4) ? L"User" : kCols[i], nr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, i == g_hdrHot ? C_TEXT : C_DIM, g_font);
         }
     }
     RECT bl = {0, cr.bottom - 1, cr.right, cr.bottom}; Fill(dc, bl, C_LINE);
@@ -1432,11 +1502,19 @@ static void ApplyColumnDefaults() {
 }
 static void SetTab(int t) {
     g_tab = t;
-    ShowWindow(g_list, t == 0 ? SW_SHOW : SW_HIDE);
+    if (t == 4 && g_simple) SetSimple(false);
+    ShowWindow(g_list, (t == 0 || t == 4) ? SW_SHOW : SW_HIDE);
     ShowWindow(g_dlist, t == 5 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_slist, t == 6 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_blist, t == 3 ? SW_SHOW : SW_HIDE);
-    if (t == 0) { RefreshWindows(); Rebuild(); SetFocus(g_list); }
+    if (t == 0 || t == 4) {          // Processes and Users share one list
+        g_inRefresh = true; ListView_SetItemState(g_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED); g_inRefresh = false;
+        g_sel.has = false; g_selIdx = -1;
+        if (t == 0) RefreshWindows();
+        Rebuild();
+        InvalidateRect(g_list, nullptr, FALSE); InvalidateRect(g_hdr, nullptr, FALSE);
+        SetFocus(g_list);
+    }
     else if (t == 1) PerfEnter();
     else if (t == 5) { RefreshWindows(); DetailsEnter(); SetFocus(g_dlist); }
     else if (t == 6) { ServicesEnter(); SetFocus(g_slist); }
@@ -1936,7 +2014,7 @@ static bool EndEnabled() {
 // =============================================================================
 enum { SV_NAME, SV_PID, SV_DESC, SV_STATUS, SV_GROUP, SV_N };
 static const wchar_t* kSCols[SV_N] = {L"Name", L"PID", L"Description", L"Status", L"Group"};
-static const int kSColW[SV_N] = {200, 70, 380, 110, 200};
+static const int kSColW[SV_N] = {240, 70, 380, 110, 200};
 static bool SRight(int c) { return c == SV_PID; }
 
 struct Svc { std::wstring name, display, group; DWORD pid = 0, state = 0, controls = 0; };
@@ -2089,6 +2167,12 @@ static void DrawSCell(NMLVCUSTOMDRAW* cd) {
     wchar_t buf[400];
     SCellText(s, col, buf, 400);
     RECT tr = rc;
+    if (col == SV_NAME) {
+        int iy = (rc.top + rc.bottom - g_iconPx) / 2;
+        if (g_svcIcon) DrawIconEx(dc, rc.left + S(8), iy, g_svcIcon, g_iconPx, g_iconPx, 0, nullptr, DI_NORMAL);
+        else if (g_sysIL) ImageList_DrawEx(g_sysIL, g_genericIcon, dc, rc.left + S(8), iy, g_iconPx, g_iconPx, CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+        tr.left += g_iconPx + S(6);
+    }
     if (SRight(col)) { tr.right -= S(10); Txt(dc, buf, tr, DT_VCENTER | DT_RIGHT, fg, g_font); }
     else { tr.left += S(8); Txt(dc, buf, tr, DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS, fg, g_font); }
 }
@@ -3139,7 +3223,7 @@ static void PaintMain(HDC dc, const RECT& paint) {
         MemDC m(dc, bot);
         Fill(m.dc, bot, C_CHROME);
         RECT ln = {bot.left, bot.top, bot.right, bot.top + 1}; Fill(m.dc, ln, C_LINE);
-        if (g_tab == 0 || g_tab == 3 || g_tab == 5 || g_tab == 6) {
+        if (g_tab == 0 || g_tab == 3 || g_tab == 4 || g_tab == 5 || g_tab == 6) {
             if (g_tab == 0) DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
             if (g_tab == 6) DrawButton(m.dc, BtnRect(1), L"Open Services", true, g_hotBtn == 1, g_downBtn == 1, -1);
             else if (g_tab == 3) {
@@ -3148,11 +3232,12 @@ static void PaintMain(HDC dc, const RECT& paint) {
             }
             else {
                 bool en = EndEnabled();
-                DrawButton(m.dc, BtnRect(1), L"End task", en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
+                const wchar_t* label = (g_tab == 4 && (!en || g_rows[g_selIdx].kind == 4)) ? L"Disconnect" : L"End task";
+                DrawButton(m.dc, BtnRect(1), label, en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
             }
         }
     }
-    if (g_tab != 0 && g_tab != 5 && g_tab != 6) {
+    if (g_tab != 0 && g_tab != 4 && g_tab != 5 && g_tab != 6) {
         RECT ct = {0, g_menuH + g_tabH, c.right, c.bottom - g_bottomH};
         if (IntersectRect(&tmp, &paint, &ct)) {
             if (g_tab == 1) { MemDC m(dc, tmp); PaintPerf(m.dc, ct); }
@@ -3182,6 +3267,8 @@ static void ToggleRow(int idx) {
     if (r.kind == 0) g_groupCollapsed[r.group] = !g_groupCollapsed[r.group];
     else if (r.kind == 1 && r.expandable) {
         if (r.expanded) g_expanded.erase(r.p->key); else g_expanded.insert(r.p->key);
+    } else if (r.kind == 4) {
+        if (r.expanded) g_userExpanded.erase((DWORD)r.aux); else g_userExpanded.insert((DWORD)r.aux);
     } else return;
     Rebuild();
 }
@@ -3198,9 +3285,20 @@ static void SetSpeed(int cmd) {
     KillTimer(g_main, ID_TIMER);
     if (!g_paused) SetTimer(g_main, ID_TIMER, g_interval, nullptr);
 }
+static void UserAction(bool signOff) {
+    if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || g_rows[g_selIdx].kind != 4) return;
+    DWORD id = (DWORD)g_rows[g_selIdx].aux;
+    std::wstring who = g_users[g_rows[g_selIdx].user].name;
+    std::wstring q = signOff ? L"Sign off " + who + L"? Any unsaved data in that session will be lost."
+                             : L"Disconnect " + who + L"? Their programs keep running and they can reconnect by signing in again.";
+    if (MessageBoxW(g_main, q.c_str(), L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    BOOL ok = signOff ? WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, id, FALSE) : WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, id, FALSE);
+    if (!ok) MessageBoxW(g_main, signOff ? L"Unable to sign off the user." : L"Unable to disconnect the user.", L"Task Manager", MB_OK | MB_ICONERROR);
+}
 static void EndSelectedTask() {
     if (!EndEnabled()) return;
     Row r = g_rows[g_selIdx];
+    if (r.kind == 4) { UserAction(false); return; }
     std::vector<Proc*> targets;
     if (r.kind == 1) { for (auto& kv : g_procs) if (kv.second->key == r.p->key) targets.push_back(kv.second.get()); }
     else targets.push_back(r.p);
@@ -3242,7 +3340,10 @@ static void DoCommand(int id) {
         case IDM_REFRESH: Refresh(); if (g_tab == 3) StartupEnter(); break;
         case IDM_SPEED_HIGH: case IDM_SPEED_NORMAL: case IDM_SPEED_LOW: case IDM_SPEED_PAUSED: SetSpeed(id); break;
         case IDM_EXPANDALL: g_expandAllPending = true; for (auto& g : g_groupCollapsed) g = false; Rebuild(); break;
-        case IDM_COLLAPSEALL: g_expanded.clear(); Rebuild(); break;
+        case IDM_COLLAPSEALL: g_expanded.clear(); g_userExpanded.clear(); Rebuild(); break;
+        case IDM_U_DISCONNECT: UserAction(false); break;
+        case IDM_U_SIGNOFF: UserAction(true); break;
+        case IDM_U_MANAGE: ShellExecuteW(g_main, L"open", L"control.exe", L"/name Microsoft.UserAccounts", nullptr, SW_SHOW); break;
         case IDM_CPU_OVERALL: g_cpuLogical = false; PerfInvalidate(); break;
         case IDM_CPU_LOGICAL: g_cpuLogical = true; PerfInvalidate(); break;
         case IDM_KERNEL: g_showKernel = !g_showKernel; PerfInvalidate(); break;
@@ -3307,7 +3408,12 @@ static void ShowContextMenu(POINT screen) {
     const Row& r = g_rows[g_selIdx];
     HMENU m = CreatePopupMenu();
     if (r.expandable) AppendMenuW(m, MF_STRING, IDM_TOGGLE, r.expanded ? L"Collapse" : L"Expand");
-    if (r.kind != 0) {
+    if (r.kind == 4) {
+        AppendMenuW(m, MF_STRING, IDM_U_DISCONNECT, L"Disconnect");
+        AppendMenuW(m, MF_STRING, IDM_U_SIGNOFF, L"Sign off");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, IDM_U_MANAGE, L"Manage user accounts");
+    } else if (r.kind != 0) {
         AppendMenuW(m, MF_STRING, IDM_ENDTASK, L"End task");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         UINT f = r.p->path.empty() ? MF_GRAYED : 0;
@@ -3355,7 +3461,7 @@ static LRESULT OnNotify(NMHDR* nm) {
                 const Row& r = g_rows[hti.iItem];
                 if (r.expandable) {
                     RECT ir; ListView_GetItemRect(g_list, hti.iItem, &ir, LVIR_BOUNDS);
-                    int lvl = r.kind == 0 ? 0 : (r.kind == 3 ? 2 : 1);
+                    int lvl = RowLevel(r);
                     int ax = ir.left + S(6) + lvl * S(18);
                     if (ia->ptAction.x >= ax - S(2) && ia->ptAction.x <= ax + S(18)) ToggleRow(hti.iItem);
                 }
@@ -3393,7 +3499,7 @@ static LRESULT OnNotify(NMHDR* nm) {
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
-    if (g_tab != 0 && g_tab != 3 && g_tab != 5 && g_tab != 6) return -1;
+    if (g_tab != 0 && g_tab != 3 && g_tab != 4 && g_tab != 5 && g_tab != 6) return -1;
     RECT a = BtnRect(0), b = BtnRect(1);
     if (g_tab == 0 && PtInRect(&a, p)) return 0;
     if (PtInRect(&b, p) && (g_tab == 6 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
@@ -3436,6 +3542,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SHFILEINFOW gi{};
             if (SHGetFileInfoW(L"x.exe", FILE_ATTRIBUTE_NORMAL, &gi, sizeof gi,
                                SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) g_genericIcon = gi.iIcon;
+
+            SHSTOCKICONINFO sii{}; sii.cbSize = sizeof sii;
+            if (SUCCEEDED(SHGetStockIconInfo(SIID_USERS, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &sii))) g_userIcon = sii.iSysImageIndex;
+            {   // the gear icon of the Services console
+                wchar_t sd[MAX_PATH]; UINT len = GetSystemDirectoryW(sd, MAX_PATH);
+                ExtractIconExW((std::wstring(sd, len) + L"\\filemgmt.dll").c_str(), 0, &g_svcIcon, nullptr, 1);
+            }
 
             InitDisks();
             SetTimer(h, ID_TIMER_ETW, 60, nullptr);          // start network tracing after the window is up
@@ -3482,7 +3595,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_SETFOCUS:
-            if (g_tab == 0 && g_list) SetFocus(g_list);
+            if ((g_tab == 0 || g_tab == 4) && g_list) SetFocus(g_list);
             else if (g_tab == 5 && g_dlist) SetFocus(g_dlist);
             else if (g_tab == 6 && g_slist) SetFocus(g_slist);
             else if (g_tab == 3 && g_blist) SetFocus(g_blist);
