@@ -150,7 +150,8 @@ enum {
     IDM_S_START, IDM_S_STOP, IDM_S_RESTART, IDM_S_OPEN, IDM_S_SEARCH, IDM_S_GOTO, IDM_S_FROMDETAILS,
     IDM_B_TOGGLE, IDM_B_OPENLOC, IDM_B_SEARCH, IDM_B_PROPS,
     IDM_U_DISCONNECT, IDM_U_SIGNOFF, IDM_U_MANAGE,
-    IDM_A_OPENLOC, IDM_A_SEARCH, IDM_A_PROPS, IDM_A_DELETE
+    IDM_A_OPENLOC, IDM_A_SEARCH, IDM_A_PROPS, IDM_A_DELETE,
+    IDM_SWITCH
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
@@ -537,7 +538,7 @@ static ULONGLONG FT(const FILETIME& f) { return ((ULONGLONG)f.dwHighDateTime << 
 
 // ----------------------------------------------------------------- sampling ----
 static BOOL CALLBACK EnumWnd(HWND h, LPARAM) {
-    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || h == GetShellWindow()) return TRUE;
     LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
     if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return TRUE;
     if (GetWindowTextLengthW(h) == 0) return TRUE;
@@ -1251,7 +1252,7 @@ static void BuildRows() {
     std::sort(appRows.begin(), appRows.end(), RowLess);
 
     if (g_simple) {
-        for (auto& r : appRows) g_rows.push_back(r);
+        for (auto& r : appRows) if (r.p->pid != GetCurrentProcessId()) g_rows.push_back(r);
         return;
     }
     std::sort(bg.begin(), bg.end(), RowLess);
@@ -1348,7 +1349,7 @@ static void CellText(const Row& r, int col, wchar_t* b, int n) {
     switch (col) {
         case 0:
             if (r.kind == 4) swprintf(b, n, L"%ls (%d)", g_users[r.user].name.c_str(), r.count);
-            else if (r.kind == 1 && r.count > 1) swprintf(b, n, L"%ls (%d)", r.p->name.c_str(), r.count);
+            else if (r.kind == 1 && r.count > 1 && !g_simple) swprintf(b, n, L"%ls (%d)", r.p->name.c_str(), r.count);
             else lstrcpynW(b, r.p->name.c_str(), n);
             break;
         case 1:
@@ -1376,6 +1377,11 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
     RECT ir;
     if (!ListView_GetItemRect(g_list, idx, &ir, LVIR_BOUNDS)) return;
     RECT rc = {hr.left + o.x, ir.top, hr.right + o.x, ir.bottom};
+    if (g_simple) {
+        if (col != 0) return;
+        RECT cr; GetClientRect(g_list, &cr);
+        rc.left = 0; rc.right = cr.right;
+    }
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
 
     const Row& r = g_rows[idx];
@@ -1398,7 +1404,7 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
             if (r.expanded) Chevron(dc, x + S(3), cy - s / 2, s, 1);
             else            Chevron(dc, x + S(5), cy - s, s, 0);
         }
-        x += S(18);
+        if (g_simple) x = rc.left + S(14); else x += S(18);
         if (r.kind != 0) {
             int ic = r.kind == 4 ? (g_userIcon >= 0 ? g_userIcon : g_genericIcon) : r.p->icon >= 0 ? r.p->icon : g_genericIcon;
             if (g_sysIL) ImageList_DrawEx(g_sysIL, ic, dc, x, cy - g_iconPx / 2, g_iconPx, g_iconPx, CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
@@ -1406,6 +1412,11 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
         }
         CellText(r, 0, buf, 160);
         RECT tr = {x, rc.top, rc.right - S(4), rc.bottom};
+        if (g_simple && r.hung) {
+            RECT hr2 = tr; hr2.right -= S(10);
+            Txt(dc, L"Not responding", hr2, DT_VCENTER | DT_RIGHT, RGB(230, 120, 120), g_font);
+            tr.right -= S(120);
+        }
         Txt(dc, buf, tr, DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS, r.kind == 0 ? C_GROUP : fg, r.kind == 0 ? g_fontB : g_font);
     } else if (r.kind != 0) {
         CellText(r, col, buf, 160);
@@ -1489,7 +1500,8 @@ static HFONT MakeFont(int px, int weight) {
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 static void ApplyChromeMetrics() {
-    g_menuH = g_summary ? 0 : S(24); g_tabH = g_summary ? 0 : S(28); g_bottomH = g_summary ? 0 : S(48);
+    bool bare = g_summary || g_simple;
+    g_menuH = bare ? 0 : S(24); g_tabH = bare ? 0 : S(28); g_bottomH = g_summary ? 0 : S(48);
 }
 static void RebuildGdi() {
     if (g_font) DeleteObject(g_font);
@@ -1628,22 +1640,63 @@ static void SetTab(int t) {
     else if (t == 2) { HistoryEnter(); SetFocus(g_alist); }
     InvalidateRect(g_main, nullptr, FALSE);
 }
+static int g_prevTab = 0;                                    // tab to return to from the small view
+static RECT g_fullRc = {0, 0, 0, 0}, g_smallRc = {0, 0, 0, 0};
+static void MoveFit(int x, int y, int w, int h) {             // move/resize, keeping the window on its monitor
+    MONITORINFO mi{sizeof mi};
+    if (GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi)) {
+        const RECT& wa = mi.rcWork;
+        w = std::min(w, (int)(wa.right - wa.left)); h = std::min(h, (int)(wa.bottom - wa.top));
+        x = std::max((int)wa.left, std::min(x, (int)wa.right - w)); y = std::max((int)wa.top, std::min(y, (int)wa.bottom - h));
+    }
+    SetWindowPos(g_main, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
 static void SetSimple(bool s) {
     if (s == g_simple) return;
-    g_simple = s;
+    if (IsZoomed(g_main)) ShowWindow(g_main, SW_RESTORE);
+    RECT cur; GetWindowRect(g_main, &cur);
     LONG_PTR st = GetWindowLongPtrW(g_list, GWL_STYLE);
     if (s) {
+        g_prevTab = g_tab;
+        if (g_tab != 0) SetTab(0);                            // the small view is the apps list, whichever tab we came from
+        g_fullRc = cur;
+        g_simple = true;
         for (int i = 0; i < 6; i++) g_colW[i] = ListView_GetColumnWidth(g_list, i);
         for (int i = 1; i < 6; i++) ListView_SetColumnWidth(g_list, i, 0);
-        st |= LVS_NOCOLUMNHEADER;
+        SetWindowLongPtrW(g_list, GWL_STYLE, st | LVS_NOCOLUMNHEADER);
+        ApplyChromeMetrics(); ComputeChrome();
+        int w, h;
+        if (g_smallRc.right > g_smallRc.left) { w = g_smallRc.right - g_smallRc.left; h = g_smallRc.bottom - g_smallRc.top; }
+        else {
+            RECT r = {0, 0, S(390), S(340)};
+            AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrW(g_main, GWL_STYLE), FALSE, 0, (UINT)g_dpi);
+            w = r.right - r.left; h = r.bottom - r.top;
+        }
+        MoveFit(cur.left, cur.top, w, h);
     } else {
-        st &= ~(LONG_PTR)LVS_NOCOLUMNHEADER;
+        g_smallRc = cur;
+        g_simple = false;
+        SetWindowLongPtrW(g_list, GWL_STYLE, st & ~(LONG_PTR)LVS_NOCOLUMNHEADER);
         for (int i = 0; i < 6; i++) ListView_SetColumnWidth(g_list, i, g_colW[i]);
+        ApplyChromeMetrics(); ComputeChrome();
+        MoveFit(cur.left, cur.top, g_fullRc.right - g_fullRc.left, g_fullRc.bottom - g_fullRc.top);
     }
-    SetWindowLongPtrW(g_list, GWL_STYLE, st);
     Layout();
     Rebuild();
-    RECT b = BotRect(); InvalidateRect(g_main, &b, FALSE);
+    if (!s && g_prevTab != 0) SetTab(g_prevTab);
+    InvalidateRect(g_main, nullptr, FALSE);
+    InvalidateRect(g_list, nullptr, FALSE);
+}
+static void SwitchToApp() {                                   // bring the selected app's window to the front
+    if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || g_rows[g_selIdx].kind != 1) return;
+    const std::wstring key = g_rows[g_selIdx].p->key;
+    for (auto& w : g_wins) {
+        auto it = g_procs.find(w.pid);
+        if (it == g_procs.end() || it->second->key != key || !IsWindow(w.hwnd)) continue;
+        if (IsIconic(w.hwnd)) ShowWindowAsync(w.hwnd, SW_RESTORE);
+        SetForegroundWindow(w.hwnd);
+        return;
+    }
 }
 // =============================================================================
 //  DETAILS TAB - flat process list (like the Windows 10 Details tab)
@@ -3539,15 +3592,15 @@ static void PaintMain(HDC dc, const RECT& paint) {
         MemDC m(dc, bot);
         Fill(m.dc, bot, C_CHROME);
         RECT ln = {bot.left, bot.top, bot.right, bot.top + 1}; Fill(m.dc, ln, C_LINE);
-        if (g_tab != 1) {
-            if (g_tab == 0) DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
+        {
+            DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
             if (g_tab == 6) DrawButton(m.dc, BtnRect(1), L"Open Services", true, g_hotBtn == 1, g_downBtn == 1, -1);
             else if (g_tab == 2) DrawButton(m.dc, BtnRect(1), L"Delete history", true, g_hotBtn == 1, g_downBtn == 1, -1);
             else if (g_tab == 3) {
                 Startup* su = BSel();
                 DrawButton(m.dc, BtnRect(1), su && !su->enabled ? L"Enable" : L"Disable", su != nullptr, su && g_hotBtn == 1, su && g_downBtn == 1, -1);
             }
-            else {
+            else if (g_tab != 1) {
                 bool en = EndEnabled();
                 const wchar_t* label = (g_tab == 4 && (!en || g_rows[g_selIdx].kind == 4)) ? L"Disconnect" : L"End task";
                 DrawButton(m.dc, BtnRect(1), label, en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
@@ -3677,6 +3730,7 @@ static void DoCommand(int id) {
         case IDM_KERNEL: g_showKernel = !g_showKernel; PerfInvalidate(); break;
         case IDM_SUMMARY: ToggleSummary(); break;
         case IDM_ENDTASK: EndSelectedTask(); break;
+        case IDM_SWITCH: SwitchToApp(); break;
         case IDM_TOGGLE: ToggleRow(g_selIdx); break;
         case IDM_OPENLOC:
             if (EndEnabled() && !g_rows[g_selIdx].p->path.empty()) {
@@ -3735,6 +3789,22 @@ static void ShowContextMenu(POINT screen) {
     if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size()) return;
     const Row& r = g_rows[g_selIdx];
     HMENU m = CreatePopupMenu();
+    if (g_simple) {
+        UINT gray = r.p->path.empty() ? MF_GRAYED : 0;
+        AppendMenuW(m, MF_STRING, IDM_SWITCH, L"Switch to");
+        AppendMenuW(m, MF_STRING, IDM_ENDTASK, L"End task");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, IDM_RUN, L"Run new task");
+        AppendMenuW(m, MF_STRING | (g_topmost ? MF_CHECKED : 0), IDM_TOP, L"Always on top");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | gray, IDM_OPENLOC, L"Open file location");
+        AppendMenuW(m, MF_STRING, IDM_SEARCH, L"Search online");
+        AppendMenuW(m, MF_STRING | gray, IDM_PROPS, L"Properties");
+        int c = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, screen.x, screen.y, 0, g_main, nullptr);
+        DestroyMenu(m);
+        if (c) DoCommand(c);
+        return;
+    }
     if (r.expandable) AppendMenuW(m, MF_STRING, IDM_TOGGLE, r.expanded ? L"Collapse" : L"Expand");
     if (r.kind == 4) {
         AppendMenuW(m, MF_STRING, IDM_U_DISCONNECT, L"Disconnect");
@@ -3799,7 +3869,7 @@ static LRESULT OnNotify(NMHDR* nm) {
         case NM_DBLCLK: {
             NMITEMACTIVATE* ia = (NMITEMACTIVATE*)nm;
             LVHITTESTINFO hti{}; hti.pt = ia->ptAction;
-            if (ListView_HitTest(g_list, &hti) >= 0) ToggleRow(hti.iItem);
+            if (ListView_HitTest(g_list, &hti) >= 0) { if (g_simple) SwitchToApp(); else ToggleRow(hti.iItem); }
             return 0;
         }
         case NM_RCLICK: {
@@ -3816,6 +3886,7 @@ static LRESULT OnNotify(NMHDR* nm) {
             if (vk == VK_RIGHT) SetExpanded(g_selIdx, true);
             else if (vk == VK_LEFT) SetExpanded(g_selIdx, false);
             else if (vk == VK_DELETE) EndSelectedTask();
+            else if (vk == VK_RETURN && g_simple) SwitchToApp();
             else if (vk == VK_F5) Refresh();
             return 0;
         }
@@ -3827,10 +3898,9 @@ static LRESULT OnNotify(NMHDR* nm) {
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
-    if (g_tab == 1) return -1;
     RECT a = BtnRect(0), b = BtnRect(1);
-    if (g_tab == 0 && PtInRect(&a, p)) return 0;
-    if (PtInRect(&b, p) && (g_tab == 6 || g_tab == 2 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
+    if (PtInRect(&a, p)) return 0;
+    if (g_tab != 1 && PtInRect(&b, p) && (g_tab == 6 || g_tab == 2 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
     return -1;
 }
 
@@ -3903,7 +3973,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return WndProc(h, WM_LBUTTONDOWN, w, l);
         }
         case WM_GETMINMAXINFO: {
-            MINMAXINFO* mm = (MINMAXINFO*)l; mm->ptMinTrackSize.x = g_summary ? S(200) : S(520); mm->ptMinTrackSize.y = g_summary ? S(100) : S(380); return 0;
+            MINMAXINFO* mm = (MINMAXINFO*)l; mm->ptMinTrackSize.x = g_summary ? S(200) : g_simple ? S(280) : S(520);
+            mm->ptMinTrackSize.y = g_summary ? S(100) : g_simple ? S(180) : S(380); return 0;
         }
         case WM_DPICHANGED: {
             g_dpi = HIWORD(w);
