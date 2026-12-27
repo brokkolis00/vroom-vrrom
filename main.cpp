@@ -43,6 +43,8 @@
 #include <psapi.h>
 #include <dxgi.h>
 #include <dbghelp.h>
+#include <shlobj.h>
+#include <sddl.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wmistr.h>
@@ -81,6 +83,7 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "pdh.lib")
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "uuid.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(linker, "/MANIFESTUAC:\"level='highestAvailable' uiAccess='false'\"")
 
@@ -141,12 +144,13 @@ enum {
     IDM_CPU_OVERALL, IDM_CPU_LOGICAL, IDM_KERNEL, IDM_SUMMARY,
     IDM_D_END, IDM_D_TREE, IDM_D_PRI0, IDM_D_PRI1, IDM_D_PRI2, IDM_D_PRI3, IDM_D_PRI4, IDM_D_PRI5,
     IDM_D_DUMP, IDM_D_OPENLOC, IDM_D_SEARCH, IDM_D_PROPS,
-    IDM_S_START, IDM_S_STOP, IDM_S_RESTART, IDM_S_OPEN, IDM_S_SEARCH, IDM_S_GOTO, IDM_S_FROMDETAILS
+    IDM_S_START, IDM_S_STOP, IDM_S_RESTART, IDM_S_OPEN, IDM_S_SEARCH, IDM_S_GOTO, IDM_S_FROMDETAILS,
+    IDM_B_TOGGLE, IDM_B_OPENLOC, IDM_B_SEARCH, IDM_B_PROPS
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
 static HINSTANCE g_inst;
-static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr;   // d* = Details tab, s* = Services tab
+static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr, g_blist, g_bhdr;   // d* = Details, s* = Services, b* = Startup
 static int  g_dpi = 96;
 static inline int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -159,6 +163,7 @@ static void DetailsTick();
 static void DetailsEnter();
 static void ServicesTick();
 static void ServicesEnter();
+static void StartupEnter();
 static void SetTab(int t);
 
 static const wchar_t* kMenus[] = {L"File", L"Options", L"View"};
@@ -1354,6 +1359,12 @@ static void RebuildGdi() {
         HIMAGELIST old = ListView_SetImageList(g_slist, il, LVSIL_SMALL);
         if (old) ImageList_Destroy(old);
     }
+    if (g_blist) {
+        SendMessageW(g_blist, WM_SETFONT, (WPARAM)g_font, TRUE);
+        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
+        HIMAGELIST old = ListView_SetImageList(g_blist, il, LVSIL_SMALL);
+        if (old) ImageList_Destroy(old);
+    }
 }
 
 // -------------------------------------------------------------- dark mode ----
@@ -1409,6 +1420,11 @@ static void Layout() {
         MoveWindow(g_slist, 0, top, c.right, h, TRUE);
         SendMessageW(g_slist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, h));
     }
+    if (g_blist) {                       // leaves a strip above for the BIOS time
+        int bh = std::max(0, h - S(26));
+        MoveWindow(g_blist, 0, top + S(26), c.right, bh, TRUE);
+        SendMessageW(g_blist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, bh));
+    }
     if (g_simple) ListView_SetColumnWidth(g_list, 0, std::max(100, (int)c.right - GetSystemMetrics(SM_CXVSCROLL)));
 }
 static void ApplyColumnDefaults() {
@@ -1419,10 +1435,12 @@ static void SetTab(int t) {
     ShowWindow(g_list, t == 0 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_dlist, t == 5 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_slist, t == 6 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_blist, t == 3 ? SW_SHOW : SW_HIDE);
     if (t == 0) { RefreshWindows(); Rebuild(); SetFocus(g_list); }
     else if (t == 1) PerfEnter();
     else if (t == 5) { RefreshWindows(); DetailsEnter(); SetFocus(g_dlist); }
     else if (t == 6) { ServicesEnter(); SetFocus(g_slist); }
+    else if (t == 3) { StartupEnter(); SetFocus(g_blist); }
     InvalidateRect(g_main, nullptr, FALSE);
 }
 static void SetSimple(bool s) {
@@ -2241,6 +2259,407 @@ static LRESULT OnNotifyServices(NMHDR* nm) {
     return 0;
 }
 
+// =============================================================================
+//  STARTUP TAB
+//  Sources: HKCU/HKLM "Run" keys and the two Startup folders. Enable/disable writes the
+//  same "StartupApproved" flag the built-in Task Manager uses, so both stay in sync.
+// =============================================================================
+enum { ST_NAME, ST_PUB, ST_STATUS, ST_IMPACT, ST_N };
+static const wchar_t* kBCols[ST_N] = {L"Name", L"Publisher", L"Status", L"Startup impact"};
+static const int kBColW[ST_N] = {300, 260, 100, 140};
+static bool BRight(int) { return false; }
+
+// src: 0 = HKCU Run, 1 = HKLM Run, 2 = HKLM Run (32-bit), 3 = user Startup folder, 4 = common Startup folder
+struct Startup { std::wstring name, publisher, path, value; int src = 0, icon = -1, impact = 0; bool enabled = true; };
+static std::vector<Startup> g_start;
+static int g_bSortCol = ST_NAME; static bool g_bSortAsc = true;
+static int g_bSelIdx = -1; static bool g_bInRefresh = false, g_bCurSel = false;
+static DWORD g_biosMs = 0;
+
+static Startup* BSel() { return (g_bSelIdx >= 0 && g_bSelIdx < (int)g_start.size()) ? &g_start[g_bSelIdx] : nullptr; }
+
+static std::wstring ExpandEnv(const std::wstring& s) {
+    wchar_t b[2048];
+    DWORD n = ExpandEnvironmentStringsW(s.c_str(), b, 2048);
+    return (n && n <= 2048) ? std::wstring(b) : s;
+}
+static std::wstring TargetFromCommand(const std::wstring& raw) {
+    std::wstring c = Trim(ExpandEnv(raw)), t;
+    if (c.empty()) return c;
+    if (c[0] == L'"') {
+        size_t e = c.find(L'"', 1);
+        t = c.substr(1, e == std::wstring::npos ? std::wstring::npos : e - 1);
+    } else {
+        size_t p = Lower(c).find(L".exe");
+        t = p != std::wstring::npos ? c.substr(0, p + 4) : c.substr(0, c.find(L' '));
+    }
+    if (t.find(L'\\') == std::wstring::npos) {
+        wchar_t f[MAX_PATH];
+        if (SearchPathW(nullptr, t.c_str(), L".exe", MAX_PATH, f, nullptr)) t = f;
+    }
+    return t;
+}
+static std::wstring VerString(const std::wstring& path, const wchar_t* key) {
+    DWORD dummy = 0, sz = GetFileVersionInfoSizeExW(FILE_VER_GET_LOCALISED, path.c_str(), &dummy);
+    if (!sz) return L"";
+    std::vector<BYTE> buf(sz);
+    if (!GetFileVersionInfoExW(FILE_VER_GET_LOCALISED, path.c_str(), 0, sz, buf.data())) return L"";
+    struct LT { WORD lang, cp; } *tr = nullptr; UINT n = 0;
+    if (!VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", (LPVOID*)&tr, &n) || n < sizeof(LT)) return L"";
+    wchar_t sub[96]; swprintf(sub, 96, L"\\StringFileInfo\\%04x%04x\\%ls", tr[0].lang, tr[0].cp, key);
+    wchar_t* v = nullptr; UINT vl = 0;
+    if (VerQueryValueW(buf.data(), sub, (LPVOID*)&v, &vl) && vl > 1) return Trim(v);
+    return L"";
+}
+
+// ---- enabled / disabled flag ----
+static HKEY ApprovedRoot(int src) { return (src == 0 || src == 3) ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE; }
+static std::wstring ApprovedKey(int src) {
+    return std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\") +
+           (src == 2 ? L"Run32" : src >= 3 ? L"StartupFolder" : L"Run");
+}
+static bool StartupIsEnabled(int src, const std::wstring& value) {
+    HKEY k; bool en = true;
+    if (RegOpenKeyExW(ApprovedRoot(src), ApprovedKey(src).c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+        BYTE b[32]; DWORD sz = sizeof b, ty = 0;
+        if (RegQueryValueExW(k, value.c_str(), nullptr, &ty, b, &sz) == ERROR_SUCCESS && ty == REG_BINARY && sz >= 1) en = (b[0] & 1) == 0;
+        RegCloseKey(k);
+    }
+    return en;
+}
+static bool StartupSetEnabled(int src, const std::wstring& value, bool enable) {
+    HKEY k;
+    if (RegCreateKeyExW(ApprovedRoot(src), ApprovedKey(src).c_str(), 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    BYTE v[12] = {0};
+    v[0] = enable ? 2 : 3;
+    if (!enable) { FILETIME ft; GetSystemTimeAsFileTime(&ft); memcpy(v + 4, &ft, 8); }
+    bool ok = RegSetValueExW(k, value.c_str(), 0, REG_BINARY, v, sizeof v) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    return ok;
+}
+
+// ---- startup impact: read from Windows' own boot diagnostics log (needs admin rights) ----
+static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
+    std::wstring sid;
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        BYTE b[256]; DWORD len = 0;
+        if (GetTokenInformation(tok, TokenUser, b, sizeof b, &len)) {
+            LPWSTR s = nullptr;
+            if (ConvertSidToStringSidW(((TOKEN_USER*)b)->User.Sid, &s)) { sid = s; LocalFree(s); }
+        }
+        CloseHandle(tok);
+    }
+    if (sid.empty()) return;
+    std::wstring dir, newest; FILETIME best = {0, 0};
+    for (const wchar_t* sys : {L"sysnative", L"system32"}) {         // sysnative: 32-bit build on 64-bit Windows
+        std::wstring d = g_sysDir + sys + L"\\wdi\\LogFiles\\StartupInfo\\";
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((d + sid + L"_StartupInfo*.xml").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (CompareFileTime(&fd.ftLastWriteTime, &best) > 0) { best = fd.ftLastWriteTime; newest = fd.cFileName; dir = d; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        break;
+    }
+    if (newest.empty()) return;
+    HANDLE f = CreateFileW((dir + newest).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD size = GetFileSize(f, nullptr), got = 0;
+    std::vector<BYTE> raw;
+    if (size != INVALID_FILE_SIZE && size > 2 && size < (8u << 20)) { raw.resize(size); if (!ReadFile(f, raw.data(), size, &got, nullptr)) got = 0; }
+    CloseHandle(f);
+    if (got < 2) return;
+    std::wstring x;
+    if (raw[0] == 0xFF && raw[1] == 0xFE) x.assign((const wchar_t*)(raw.data() + 2), (got - 2) / 2);
+    else {
+        int n = MultiByteToWideChar(CP_UTF8, 0, (const char*)raw.data(), (int)got, nullptr, 0);
+        x.resize(n > 0 ? n : 0);
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, (const char*)raw.data(), (int)got, &x[0], n);
+    }
+    auto value = [&](const wchar_t* tag, size_t from, size_t to) -> unsigned long long {
+        size_t p = x.find(tag, from);
+        if (p == std::wstring::npos || p >= to) return 0;
+        p = x.find(L'>', p);
+        return p == std::wstring::npos ? 0 : wcstoull(x.c_str() + p + 1, nullptr, 10);
+    };
+    const std::wstring open = L"<Process Name=\"";
+    for (size_t p = x.find(open); p != std::wstring::npos; p = x.find(open, p + 1)) {
+        size_t a = p + open.size(), q = x.find(L'"', a), end = x.find(L"</Process>", a);
+        if (q == std::wstring::npos) break;
+        unsigned long long disk = value(L"<DiskUsage", a, end), cpu = value(L"<CpuUsage", a, end);   // bytes, microseconds
+        int impact = (cpu > 1000000 || disk > 3 * 1048576) ? 4 : (cpu >= 300000 || disk >= 300 * 1024) ? 3 : 2;
+        int& slot = m[Lower(x.substr(a, q - a))];
+        slot = std::max(slot, impact);
+    }
+}
+
+// ---- collecting entries ----
+static void AddStartup(int src, const std::wstring& value, const std::wstring& path, const std::wstring& fallbackName) {
+    Startup s;
+    s.src = src; s.value = value; s.path = path;
+    s.name = VerString(path, L"FileDescription");
+    if (s.name.empty()) s.name = fallbackName;
+    s.publisher = VerString(path, L"CompanyName");
+    s.enabled = StartupIsEnabled(src, value);
+    SHFILEINFOW sfi{};
+    if (!path.empty() && SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) s.icon = sfi.iIcon;
+    g_start.push_back(std::move(s));
+}
+static void EnumRunKey(int src, HKEY root, REGSAM view) {
+    HKEY k;
+    if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE | view, &k) != ERROR_SUCCESS) return;
+    for (DWORD i = 0;; i++) {
+        wchar_t name[512]; DWORD nl = 512, ty = 0;
+        wchar_t data[2050]; DWORD dl = sizeof(data) - 4;
+        LONG r = RegEnumValueW(k, i, name, &nl, nullptr, &ty, (BYTE*)data, &dl);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r == ERROR_MORE_DATA) continue;
+        if (r != ERROR_SUCCESS) break;
+        if ((ty != REG_SZ && ty != REG_EXPAND_SZ) || !name[0]) continue;
+        data[dl / sizeof(wchar_t)] = 0;
+        AddStartup(src, name, TargetFromCommand(data), name);
+    }
+    RegCloseKey(k);
+}
+static std::wstring ResolveShortcut(const std::wstring& lnk) {
+    std::wstring r;
+    IShellLinkW* sl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&sl))) return r;
+    IPersistFile* pf = nullptr;
+    if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf))) {
+        wchar_t t[MAX_PATH] = L"";
+        if (SUCCEEDED(pf->Load(lnk.c_str(), STGM_READ)) && SUCCEEDED(sl->GetPath(t, MAX_PATH, nullptr, 0))) r = t;
+        pf->Release();
+    }
+    sl->Release();
+    return r;
+}
+static void EnumStartupFolder(int src, int csidl) {
+    wchar_t dir[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, csidl, nullptr, 0, dir))) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((std::wstring(dir) + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !_wcsicmp(fd.cFileName, L"desktop.ini")) continue;
+        std::wstring file = fd.cFileName, full = std::wstring(dir) + L"\\" + file, target = full;
+        size_t dot = file.rfind(L'.');
+        if (dot != std::wstring::npos && !_wcsicmp(file.c_str() + dot, L".lnk")) {
+            std::wstring t = ResolveShortcut(full);
+            if (!t.empty()) target = t;
+        }
+        AddStartup(src, file, target, file.substr(0, dot));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static const wchar_t* ImpactText(const Startup& s) {
+    if (!s.enabled) return L"None";
+    return s.impact == 4 ? L"High" : s.impact == 3 ? L"Medium" : s.impact == 2 ? L"Low" : L"Not measured";
+}
+static bool BLess(const Startup& a, const Startup& b) {
+    int c = 0;
+    switch (g_bSortCol) {
+        case ST_NAME: c = _wcsicmp(a.name.c_str(), b.name.c_str()); break;
+        case ST_PUB: c = _wcsicmp(a.publisher.c_str(), b.publisher.c_str()); break;
+        case ST_STATUS: c = (int)b.enabled - (int)a.enabled; break;
+        case ST_IMPACT: c = (a.enabled ? a.impact : -1) - (b.enabled ? b.impact : -1); break;
+    }
+    if (!g_bSortAsc) c = -c;
+    if (c) return c < 0;
+    return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+}
+// sort and redraw, keeping the selected entry selected
+static void StartupApply(int src, const std::wstring& value) {
+    std::sort(g_start.begin(), g_start.end(), BLess);
+    g_bInRefresh = true;
+    ListView_SetItemState(g_blist, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetItemCountEx(g_blist, (int)g_start.size(), LVSICF_NOSCROLL);
+    g_bSelIdx = -1;
+    for (int i = 0; i < (int)g_start.size(); i++)
+        if (g_start[i].src == src && g_start[i].value == value) { g_bSelIdx = i; break; }
+    if (g_bSelIdx >= 0) ListView_SetItemState(g_blist, g_bSelIdx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    g_bInRefresh = false;
+    InvalidateRect(g_blist, nullptr, FALSE);
+    if (g_bhdr) InvalidateRect(g_bhdr, nullptr, FALSE);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+// (re)read everything: only when the tab is opened or refreshed, so it costs nothing otherwise
+static void StartupEnter() {
+    int src = -1; std::wstring value;
+    if (Startup* s = BSel()) { src = s->src; value = s->value; }
+    g_start.clear();
+    EnumRunKey(0, HKEY_CURRENT_USER, KEY_WOW64_64KEY);
+    EnumRunKey(1, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
+    if (NativeArch() != 1) EnumRunKey(2, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);   // 64-bit Windows only
+    EnumStartupFolder(3, CSIDL_STARTUP);
+    EnumStartupFolder(4, CSIDL_COMMON_STARTUP);
+    std::unordered_map<std::wstring, int> impact;
+    LoadImpact(impact);
+    for (auto& s : g_start) { auto it = impact.find(Lower(s.path)); if (it != impact.end()) s.impact = it->second; }
+    DWORD v = 0, sz = sizeof v;
+    g_biosMs = RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"FwPOSTTime",
+                            RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS ? v : 0;
+    StartupApply(src, value);
+}
+
+static void BCellText(const Startup& s, int col, wchar_t* b, int n) {
+    b[0] = 0;
+    switch (col) {
+        case ST_NAME: lstrcpynW(b, s.name.c_str(), n); break;
+        case ST_PUB: lstrcpynW(b, s.publisher.c_str(), n); break;
+        case ST_STATUS: lstrcpynW(b, s.enabled ? L"Enabled" : L"Disabled", n); break;
+        case ST_IMPACT: lstrcpynW(b, ImpactText(s), n); break;
+    }
+}
+static void DrawBCell(NMLVCUSTOMDRAW* cd) {
+    HDC dc = cd->nmcd.hdc;
+    int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
+    if (idx < 0 || idx >= (int)g_start.size() || col < 0 || col >= ST_N) return;
+    RECT hr;
+    if (!Header_GetItemRect(g_bhdr, col, &hr)) return;
+    POINT o = {0, 0}; MapWindowPoints(g_bhdr, g_blist, &o, 1);
+    RECT ir;
+    if (!ListView_GetItemRect(g_blist, idx, &ir, LVIR_BOUNDS)) return;
+    RECT rc = {hr.left + o.x, ir.top, hr.right + o.x, ir.bottom};
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    const Startup& s = g_start[idx];
+    Fill(dc, rc, g_bCurSel ? C_SEL : C_LIST);
+    COLORREF fg = g_bCurSel ? RGB(255, 255, 255) : C_TEXT;
+    wchar_t buf[400];
+    BCellText(s, col, buf, 400);
+    RECT tr = rc; tr.left += S(8);
+    if (col == ST_NAME) {
+        int cy = (rc.top + rc.bottom) / 2;
+        if (g_sysIL) ImageList_DrawEx(g_sysIL, s.icon >= 0 ? s.icon : g_genericIcon, dc, tr.left, cy - g_iconPx / 2, g_iconPx, g_iconPx,
+                                      CLR_NONE, CLR_NONE, ILD_TRANSPARENT);
+        tr.left += g_iconPx + S(6);
+    }
+    Txt(dc, buf, tr, DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS, fg, g_font);
+}
+static LRESULT StartupCustomDraw(NMLVCUSTOMDRAW* cd) {
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT:
+            g_bCurSel = (ListView_GetItemState(g_blist, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+            return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: DrawBCell(cd); return CDRF_SKIPDEFAULT;
+    }
+    return CDRF_DODEFAULT;
+}
+static PlainHdr g_bHdrCfg;
+static void ApplyStartupColumns() {
+    if (!g_blist) return;
+    for (int i = 0; i < ST_N; i++) ListView_SetColumnWidth(g_blist, i, S(kBColW[i]));
+}
+static void CreateStartupList(HWND parent) {
+    g_blist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
+                              LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
+    DarkWindow(g_blist);
+    SetWindowTheme(g_blist, L"DarkMode_Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(g_blist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(g_blist, C_LIST);
+    ListView_SetTextBkColor(g_blist, C_LIST);
+    ListView_SetTextColor(g_blist, C_TEXT);
+    for (int i = 0; i < ST_N; i++) {
+        LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
+        c.pszText = (LPWSTR)kBCols[i]; c.cx = S(kBColW[i]); c.iSubItem = i; c.fmt = LVCFMT_LEFT;
+        ListView_InsertColumn(g_blist, i, &c);
+    }
+    g_bhdr = ListView_GetHeader(g_blist);
+    g_bHdrCfg = {kBCols, ST_N, BRight, &g_bSortCol, &g_bSortAsc, -1};
+    SetWindowSubclass(g_bhdr, PlainHeaderProc, 4, (DWORD_PTR)&g_bHdrCfg);
+}
+
+// ---- actions ----
+static void StartupToggle() {
+    Startup* s = BSel();
+    if (!s) return;
+    int src = s->src; std::wstring value = s->value;
+    bool enable = !s->enabled;
+    if (StartupSetEnabled(src, value, enable)) { s->enabled = enable; StartupApply(src, value); }
+    else MessageBoxW(g_main, L"Unable to change this startup item.\n\nAccess is denied. Items that apply to all users need "
+                             L"administrator rights.", L"Task Manager", MB_OK | MB_ICONERROR);
+}
+static void StartupCommand(int id) {
+    Startup* s = BSel();
+    if (!s) return;
+    if (id == IDM_B_TOGGLE) StartupToggle();
+    else if (id == IDM_B_OPENLOC && !s->path.empty()) {
+        std::wstring a = L"/select,\"" + s->path + L"\"";
+        ShellExecuteW(g_main, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOW);
+    } else if (id == IDM_B_SEARCH) {
+        std::wstring q = L"https://www.bing.com/search?q=";
+        for (wchar_t ch : s->name) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
+        ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+    } else if (id == IDM_B_PROPS && !s->path.empty()) {
+        SHELLEXECUTEINFOW sei{sizeof sei};
+        sei.fMask = SEE_MASK_INVOKEIDLIST; sei.hwnd = g_main; sei.lpVerb = L"properties";
+        sei.lpFile = s->path.c_str(); sei.nShow = SW_SHOW;
+        ShellExecuteExW(&sei);
+    }
+}
+static void BShowContext(POINT screen) {
+    Startup* s = BSel();
+    if (!s) return;
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IDM_B_TOGGLE, s->enabled ? L"Disable" : L"Enable");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    UINT f = s->path.empty() ? MF_GRAYED : 0;
+    AppendMenuW(m, MF_STRING | f, IDM_B_OPENLOC, L"Open file location");
+    AppendMenuW(m, MF_STRING, IDM_B_SEARCH, L"Search online");
+    AppendMenuW(m, MF_STRING | f, IDM_B_PROPS, L"Properties");
+    int cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, screen.x, screen.y, 0, g_main, nullptr);
+    DestroyMenu(m);
+    if (cmd) DoCommand(cmd);
+}
+static LRESULT OnNotifyStartup(NMHDR* nm) {
+    switch (nm->code) {
+        case NM_CUSTOMDRAW: return StartupCustomDraw((NMLVCUSTOMDRAW*)nm);
+        case LVN_GETDISPINFOW: {
+            NMLVDISPINFOW* di = (NMLVDISPINFOW*)nm;
+            if ((di->item.mask & LVIF_TEXT) && di->item.iItem >= 0 && di->item.iItem < (int)g_start.size())
+                BCellText(g_start[di->item.iItem], di->item.iSubItem, di->item.pszText, di->item.cchTextMax);
+            return 0;
+        }
+        case LVN_ODFINDITEMW: return -1;
+        case LVN_COLUMNCLICK: {
+            int c = ((NMLISTVIEW*)nm)->iSubItem;
+            if (c == g_bSortCol) g_bSortAsc = !g_bSortAsc; else { g_bSortCol = c; g_bSortAsc = c != ST_IMPACT; }
+            int src = -1; std::wstring value;
+            if (Startup* s = BSel()) { src = s->src; value = s->value; }
+            StartupApply(src, value);
+            return 0;
+        }
+        case LVN_ITEMCHANGED: {
+            if (g_bInRefresh) return 0;
+            NMLISTVIEW* n = (NMLISTVIEW*)nm;
+            if (!(n->uChanged & LVIF_STATE)) return 0;
+            if (n->uNewState & LVIS_SELECTED) g_bSelIdx = n->iItem;
+            else if (n->iItem == -1 || n->iItem == g_bSelIdx) g_bSelIdx = -1;
+            RECT b = BotRect(); InvalidateRect(g_main, &b, FALSE);
+            return 0;
+        }
+        case NM_RCLICK: {
+            NMITEMACTIVATE* ia = (NMITEMACTIVATE*)nm;
+            LVHITTESTINFO hti{}; hti.pt = ia->ptAction;
+            if (ListView_HitTest(g_blist, &hti) >= 0 && hti.iItem >= 0) {
+                ListView_SetItemState(g_blist, hti.iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                POINT p; GetCursorPos(&p); BShowContext(p);
+            }
+            return 0;
+        }
+        case LVN_KEYDOWN:
+            if (((NMLVKEYDOWN*)nm)->wVKey == VK_F5) StartupEnter();
+            return 0;
+    }
+    return 0;
+}
+
 static RECT BtnRect(int which) {
     RECT c; GetClientRect(g_main, &c);
     int h = S(28), y = c.bottom - g_bottomH + (g_bottomH - h) / 2;
@@ -2720,9 +3139,13 @@ static void PaintMain(HDC dc, const RECT& paint) {
         MemDC m(dc, bot);
         Fill(m.dc, bot, C_CHROME);
         RECT ln = {bot.left, bot.top, bot.right, bot.top + 1}; Fill(m.dc, ln, C_LINE);
-        if (g_tab == 0 || g_tab == 5 || g_tab == 6) {
+        if (g_tab == 0 || g_tab == 3 || g_tab == 5 || g_tab == 6) {
             if (g_tab == 0) DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
             if (g_tab == 6) DrawButton(m.dc, BtnRect(1), L"Open Services", true, g_hotBtn == 1, g_downBtn == 1, -1);
+            else if (g_tab == 3) {
+                Startup* su = BSel();
+                DrawButton(m.dc, BtnRect(1), su && !su->enabled ? L"Enable" : L"Disable", su != nullptr, su && g_hotBtn == 1, su && g_downBtn == 1, -1);
+            }
             else {
                 bool en = EndEnabled();
                 DrawButton(m.dc, BtnRect(1), L"End task", en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
@@ -2733,6 +3156,16 @@ static void PaintMain(HDC dc, const RECT& paint) {
         RECT ct = {0, g_menuH + g_tabH, c.right, c.bottom - g_bottomH};
         if (IntersectRect(&tmp, &paint, &ct)) {
             if (g_tab == 1) { MemDC m(dc, tmp); PaintPerf(m.dc, ct); }
+            else if (g_tab == 3) {
+                RECT st = {0, ct.top, c.right, ct.top + S(26)};
+                MemDC m(dc, st);
+                Fill(m.dc, st, C_CHROME);
+                if (g_biosMs) {
+                    wchar_t t[64]; swprintf(t, 64, L"Last BIOS time: %.1f seconds", g_biosMs / 1000.0);
+                    RECT tr = st; tr.right -= S(14);
+                    Txt(m.dc, t, tr, DT_RIGHT | DT_VCENTER, C_TEXT, g_font);
+                }
+            }
             else {
                 Fill(dc, ct, C_LIST);
                 wchar_t msg[96]; swprintf(msg, 96, L"The \"%ls\" tab isn't implemented yet.", kTabs[g_tab]);
@@ -2798,6 +3231,7 @@ static void RunDialog() {
 static void DoCommand(int id) {
     if (id >= IDM_D_END && id <= IDM_D_PROPS) { DetailsCommand(id); return; }
     if (id >= IDM_S_START && id <= IDM_S_FROMDETAILS) { ServicesCommand(id); return; }
+    if (id >= IDM_B_TOGGLE && id <= IDM_B_PROPS) { StartupCommand(id); return; }
     switch (id) {
         case IDM_RUN: RunDialog(); break;
         case IDM_EXIT: DestroyWindow(g_main); break;
@@ -2805,7 +3239,7 @@ static void DoCommand(int id) {
             g_topmost = !g_topmost;
             SetWindowPos(g_main, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             break;
-        case IDM_REFRESH: Refresh(); break;
+        case IDM_REFRESH: Refresh(); if (g_tab == 3) StartupEnter(); break;
         case IDM_SPEED_HIGH: case IDM_SPEED_NORMAL: case IDM_SPEED_LOW: case IDM_SPEED_PAUSED: SetSpeed(id); break;
         case IDM_EXPANDALL: g_expandAllPending = true; for (auto& g : g_groupCollapsed) g = false; Rebuild(); break;
         case IDM_COLLAPSEALL: g_expanded.clear(); Rebuild(); break;
@@ -2959,10 +3393,10 @@ static LRESULT OnNotify(NMHDR* nm) {
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
-    if (g_tab != 0 && g_tab != 5 && g_tab != 6) return -1;
+    if (g_tab != 0 && g_tab != 3 && g_tab != 5 && g_tab != 6) return -1;
     RECT a = BtnRect(0), b = BtnRect(1);
     if (g_tab == 0 && PtInRect(&a, p)) return 0;
-    if (PtInRect(&b, p) && (g_tab == 6 || EndEnabled())) return 1;
+    if (PtInRect(&b, p) && (g_tab == 6 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
     return -1;
 }
 
@@ -2993,6 +3427,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetWindowSubclass(g_hdr, HeaderProc, 1, 0);
             CreateDetailsList(h);
             CreateServicesList(h);
+            CreateStartupList(h);
             RebuildGdi();                                   // now also fonts + row height for the lists
             ComputeChrome();
 
@@ -3034,6 +3469,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!g_simple) ApplyColumnDefaults();
             ApplyDetailsColumns();
             ApplyServicesColumns();
+            ApplyStartupColumns();
             Layout();
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -3049,6 +3485,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_tab == 0 && g_list) SetFocus(g_list);
             else if (g_tab == 5 && g_dlist) SetFocus(g_dlist);
             else if (g_tab == 6 && g_slist) SetFocus(g_slist);
+            else if (g_tab == 3 && g_blist) SetFocus(g_blist);
             return 0;
         case WM_TIMER:
             if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); return 0; }
@@ -3061,6 +3498,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             NMHDR* nm = (NMHDR*)l;
             if (g_dlist && nm->hwndFrom == g_dlist) return OnNotifyDetails(nm);
             if (g_slist && nm->hwndFrom == g_slist) return OnNotifyServices(nm);
+            if (g_blist && nm->hwndFrom == g_blist) return OnNotifyStartup(nm);
             return OnNotify(nm);
         }
         case WM_COMMAND: DoCommand((int)LOWORD(w)); return 0;
@@ -3114,7 +3552,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 int b = g_downBtn; g_downBtn = -1; ReleaseCapture();
                 RECT br = BotRect(); InvalidateRect(h, &br, FALSE);
-                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_tab == 5) DEndTask(); else if (g_tab == 6) OpenServicesMsc(); else EndSelectedTask(); }
+                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_tab == 5) DEndTask(); else if (g_tab == 6) OpenServicesMsc(); else if (g_tab == 3) StartupToggle(); else EndSelectedTask(); }
             }
             return 0;
         case WM_RBUTTONUP:
