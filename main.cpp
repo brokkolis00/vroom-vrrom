@@ -151,7 +151,7 @@ enum {
     IDM_B_TOGGLE, IDM_B_OPENLOC, IDM_B_SEARCH, IDM_B_PROPS,
     IDM_U_DISCONNECT, IDM_U_SIGNOFF, IDM_U_MANAGE,
     IDM_A_OPENLOC, IDM_A_SEARCH, IDM_A_PROPS, IDM_A_DELETE,
-    IDM_SWITCH
+    IDM_SWITCH, IDM_GROUPTYPE
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
@@ -190,6 +190,7 @@ static bool g_trackingMouse = false;
 static bool g_topmost = false, g_simple = false;
 static UINT g_interval = 1000;
 static bool g_paused = false, g_firstTick = true, g_timerSuspended = false;
+static bool g_groupByType = true;              // View > Group by type (Processes tab)
 static bool g_summary = false;                 // Performance tab 'graph summary' (small) view
 static RECT g_savedRc = {0, 0, 0, 0};
 static int  g_speedCmd = IDM_SPEED_NORMAL;
@@ -1255,6 +1256,22 @@ static void BuildRows() {
         for (auto& r : appRows) if (r.p->pid != GetCurrentProcessId()) g_rows.push_back(r);
         return;
     }
+    if (!g_groupByType) {                       // one flat list, sorted across apps and processes
+        static std::vector<Row> all;
+        all = appRows;
+        all.insert(all.end(), bg.begin(), bg.end());
+        all.insert(all.end(), win.begin(), win.end());
+        std::sort(all.begin(), all.end(), RowLess);
+        for (auto& r : all) {
+            g_rows.push_back(r);
+            if (r.kind != 1 || !r.expanded) continue;
+            std::vector<Row> kids;
+            for (Proc* p : apps[r.aux].procs) kids.push_back(MakeRow(3, p));
+            std::sort(kids.begin(), kids.end(), RowLess);
+            for (auto& k : kids) g_rows.push_back(k);
+        }
+        return;
+    }
     std::sort(bg.begin(), bg.end(), RowLess);
     std::sort(win.begin(), win.end(), RowLess);
 
@@ -1366,7 +1383,11 @@ static void CellText(const Row& r, int col, wchar_t* b, int n) {
 
 // ------------------------------------------------------ list cell painting ----
 static bool g_curSel = false;
-static int RowLevel(const Row& r) { return (r.kind == 0 || r.kind == 4) ? 0 : (r.kind == 3 && g_tab != 4) ? 2 : 1; }
+static int RowLevel(const Row& r) {
+    if (r.kind == 0 || r.kind == 4) return 0;
+    int base = (g_tab == 4 || !g_groupByType) ? 0 : 1;
+    return r.kind == 3 ? base + 1 : base;
+}
 static void DrawCell(NMLVCUSTOMDRAW* cd) {
     HDC dc = cd->nmcd.hdc;
     int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
@@ -3731,6 +3752,7 @@ static void DoCommand(int id) {
         case IDM_SUMMARY: ToggleSummary(); break;
         case IDM_ENDTASK: EndSelectedTask(); break;
         case IDM_SWITCH: SwitchToApp(); break;
+        case IDM_GROUPTYPE: g_groupByType = !g_groupByType; if (g_tab == 0) Rebuild(); break;
         case IDM_TOGGLE: ToggleRow(g_selIdx); break;
         case IDM_OPENLOC:
             if (EndEnabled() && !g_rows[g_selIdx].p->path.empty()) {
@@ -3775,6 +3797,7 @@ static void ShowMenuBar(int i) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, IDM_EXPANDALL, L"Expand all");
         AppendMenuW(m, MF_STRING, IDM_COLLAPSEALL, L"Collapse all");
+        AppendMenuW(m, MF_STRING | (g_groupByType ? MF_CHECKED : 0), IDM_GROUPTYPE, L"Group by type");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | (g_tab == 1 ? 0 : MF_GRAYED), IDM_SUMMARY, L"Graph summary view");
     }
