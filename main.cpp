@@ -140,12 +140,13 @@ enum {
     IDM_ENDTASK, IDM_TOGGLE, IDM_OPENLOC, IDM_SEARCH, IDM_PROPS,
     IDM_CPU_OVERALL, IDM_CPU_LOGICAL, IDM_KERNEL, IDM_SUMMARY,
     IDM_D_END, IDM_D_TREE, IDM_D_PRI0, IDM_D_PRI1, IDM_D_PRI2, IDM_D_PRI3, IDM_D_PRI4, IDM_D_PRI5,
-    IDM_D_DUMP, IDM_D_OPENLOC, IDM_D_SEARCH, IDM_D_PROPS
+    IDM_D_DUMP, IDM_D_OPENLOC, IDM_D_SEARCH, IDM_D_PROPS,
+    IDM_S_START, IDM_S_STOP, IDM_S_RESTART, IDM_S_OPEN, IDM_S_SEARCH, IDM_S_GOTO, IDM_S_FROMDETAILS
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
 static HINSTANCE g_inst;
-static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr;      // g_dlist/g_dhdr = Details tab list + header
+static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr;   // d* = Details tab, s* = Services tab
 static int  g_dpi = 96;
 static inline int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -156,6 +157,9 @@ static int g_genericIcon = 0, g_iconPx = 16;
 static int g_menuH, g_tabH, g_bottomH, g_hdrH, g_dhdrH, g_rowH;
 static void DetailsTick();
 static void DetailsEnter();
+static void ServicesTick();
+static void ServicesEnter();
+static void SetTab(int t);
 
 static const wchar_t* kMenus[] = {L"File", L"Options", L"View"};
 static const wchar_t* kTabs[]  = {L"Processes", L"Performance", L"App history", L"Startup", L"Users", L"Details", L"Services"};
@@ -1169,6 +1173,7 @@ static void Refresh() {
     if (g_tab == 0) { BuildRows(); ApplyRows(); }          // hidden tabs cost nothing
     else if (g_tab == 1) PerfTick();
     else if (g_tab == 5) DetailsTick();
+    else if (g_tab == 6) ServicesTick();
 }
 static void Rebuild() { BuildRows(); ApplyRows(); }
 
@@ -1343,6 +1348,12 @@ static void RebuildGdi() {
         HIMAGELIST old = ListView_SetImageList(g_dlist, il, LVSIL_SMALL);
         if (old) ImageList_Destroy(old);
     }
+    if (g_slist) {
+        SendMessageW(g_slist, WM_SETFONT, (WPARAM)g_font, TRUE);
+        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
+        HIMAGELIST old = ListView_SetImageList(g_slist, il, LVSIL_SMALL);
+        if (old) ImageList_Destroy(old);
+    }
 }
 
 // -------------------------------------------------------------- dark mode ----
@@ -1394,6 +1405,10 @@ static void Layout() {
         MoveWindow(g_dlist, 0, top, c.right, h, TRUE);
         SendMessageW(g_dlist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, h));
     }
+    if (g_slist) {
+        MoveWindow(g_slist, 0, top, c.right, h, TRUE);
+        SendMessageW(g_slist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, h));
+    }
     if (g_simple) ListView_SetColumnWidth(g_list, 0, std::max(100, (int)c.right - GetSystemMetrics(SM_CXVSCROLL)));
 }
 static void ApplyColumnDefaults() {
@@ -1403,9 +1418,11 @@ static void SetTab(int t) {
     g_tab = t;
     ShowWindow(g_list, t == 0 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_dlist, t == 5 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_slist, t == 6 ? SW_SHOW : SW_HIDE);
     if (t == 0) { RefreshWindows(); Rebuild(); SetFocus(g_list); }
     else if (t == 1) PerfEnter();
     else if (t == 5) { RefreshWindows(); DetailsEnter(); SetFocus(g_dlist); }
+    else if (t == 6) { ServicesEnter(); SetFocus(g_slist); }
     InvalidateRect(g_main, nullptr, FALSE);
 }
 static void SetSimple(bool s) {
@@ -1441,7 +1458,6 @@ static Proc g_idleProc;
 static int g_dSortCol = DC_NAME; static bool g_dSortAsc = true;
 static int g_dSelIdx = -1; static bool g_dHasSel = false, g_dInRefresh = false, g_dCurSel = false;
 static DWORD g_dSelPid = 0; static LONGLONG g_dSelCreate = 0;
-static int g_dHdrHot = -1;
 
 static Proc* DSel() { return (g_dSelIdx >= 0 && g_dSelIdx < (int)g_drows.size()) ? g_drows[g_dSelIdx] : nullptr; }
 
@@ -1638,30 +1654,32 @@ static LRESULT DetailsCustomDraw(NMLVCUSTOMDRAW* cd) {
     }
     return CDRF_DODEFAULT;
 }
-static void PaintHeaderPlain(HWND h, HDC dc) {
+struct PlainHdr { const wchar_t* const* names; int n; bool (*right)(int); int* sortCol; bool* sortAsc; int hot; };
+static void PaintHeaderPlain(HWND h, HDC dc, const PlainHdr* c) {
     RECT cr; GetClientRect(h, &cr);
     Fill(dc, cr, C_CHROME);
     int n = Header_GetItemCount(h);
-    for (int i = 0; i < n && i < DC_N; i++) {
+    for (int i = 0; i < n && i < c->n; i++) {
         RECT ir; if (!Header_GetItemRect(h, i, &ir) || ir.right <= ir.left) continue;
-        if (i == g_dHdrHot) Fill(dc, ir, C_HOT);
+        if (i == c->hot) Fill(dc, ir, C_HOT);
         RECT dv = {ir.right - 1, ir.top + S(6), ir.right, ir.bottom - S(4)}; Fill(dc, dv, C_LINE);
-        if (i == g_dSortCol) {
-            int s = std::max(2, S(3));
-            Chevron(dc, (ir.left + ir.right) / 2 - s, ir.top + S(4), s, g_dSortAsc ? 2 : 1);
+        if (i == *c->sortCol) {
+            int sz = std::max(2, S(3));
+            Chevron(dc, (ir.left + ir.right) / 2 - sz, ir.top + S(4), sz, *c->sortAsc ? 2 : 1);
         }
         RECT tr = {ir.left + S(8), cr.bottom - S(22), ir.right - S(10), cr.bottom - S(3)};
-        Txt(dc, kDCols[i], tr, (DRight(i) ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_END_ELLIPSIS, i == g_dHdrHot ? C_TEXT : C_DIM, g_font);
+        Txt(dc, c->names[i], tr, (c->right(i) ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_END_ELLIPSIS, i == c->hot ? C_TEXT : C_DIM, g_font);
     }
     RECT bl = {0, cr.bottom - 1, cr.right, cr.bottom}; Fill(dc, bl, C_LINE);
 }
-static LRESULT CALLBACK DetailsHeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+static LRESULT CALLBACK PlainHeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref) {
+    PlainHdr* c = (PlainHdr*)ref;
     switch (m) {
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
             RECT cr; GetClientRect(h, &cr);
-            { MemDC mem(dc, cr); PaintHeaderPlain(h, mem.dc); }
+            { MemDC mem(dc, cr); PaintHeaderPlain(h, mem.dc, c); }
             EndPaint(h, &ps);
             return 0;
         }
@@ -1675,15 +1693,16 @@ static LRESULT CALLBACK DetailsHeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UI
             HDHITTESTINFO hti{}; hti.pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             int it = (int)SendMessageW(h, HDM_HITTEST, 0, (LPARAM)&hti);
             if (!(hti.flags & HHT_ONHEADER)) it = -1;
-            if (it != g_dHdrHot) { g_dHdrHot = it; InvalidateRect(h, nullptr, FALSE); }
+            if (it != c->hot) { c->hot = it; InvalidateRect(h, nullptr, FALSE); }
             TRACKMOUSEEVENT te = {sizeof te, TME_LEAVE, h, 0}; TrackMouseEvent(&te);
             break;
         }
-        case WM_MOUSELEAVE: if (g_dHdrHot != -1) { g_dHdrHot = -1; InvalidateRect(h, nullptr, FALSE); } break;
-        case WM_NCDESTROY: RemoveWindowSubclass(h, DetailsHeaderProc, 2); break;
+        case WM_MOUSELEAVE: if (c->hot != -1) { c->hot = -1; InvalidateRect(h, nullptr, FALSE); } break;
+        case WM_NCDESTROY: RemoveWindowSubclass(h, PlainHeaderProc, id); break;
     }
     return DefSubclassProc(h, m, w, l);
 }
+static PlainHdr g_dHdrCfg;
 static void ApplyDetailsColumns() {
     if (!g_dlist) return;
     for (int i = 0; i < DC_N; i++) ListView_SetColumnWidth(g_dlist, i, S(kDColW[i]));
@@ -1705,7 +1724,8 @@ static void CreateDetailsList(HWND parent) {
         ListView_InsertColumn(g_dlist, i, &c);
     }
     g_dhdr = ListView_GetHeader(g_dlist);
-    SetWindowSubclass(g_dhdr, DetailsHeaderProc, 2, 0);
+    g_dHdrCfg = {kDCols, DC_N, DRight, &g_dSortCol, &g_dSortAsc, -1};
+    SetWindowSubclass(g_dhdr, PlainHeaderProc, 2, (DWORD_PTR)&g_dHdrCfg);
 }
 
 // ---- actions ----
@@ -1833,6 +1853,7 @@ static void DShowContext(POINT screen) {
     AppendMenuW(m, MF_STRING | f, IDM_D_OPENLOC, L"Open file location");
     AppendMenuW(m, MF_STRING, IDM_D_SEARCH, L"Search online");
     AppendMenuW(m, MF_STRING | f, IDM_D_PROPS, L"Properties");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IDM_S_FROMDETAILS, L"Go to service(s)");
     int cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, screen.x, screen.y, 0, g_main, nullptr);
     DestroyMenu(m);
     if (cmd) DoCommand(cmd);
@@ -1892,6 +1913,334 @@ static bool EndEnabled() {
     if (g_tab == 5) { Proc* p = DSel(); return p && p->pid != 0; }
     return g_selIdx >= 0 && g_selIdx < (int)g_rows.size() && g_rows[g_selIdx].kind != 0;
 }
+// =============================================================================
+//  SERVICES TAB
+// =============================================================================
+enum { SV_NAME, SV_PID, SV_DESC, SV_STATUS, SV_GROUP, SV_N };
+static const wchar_t* kSCols[SV_N] = {L"Name", L"PID", L"Description", L"Status", L"Group"};
+static const int kSColW[SV_N] = {200, 70, 380, 110, 200};
+static bool SRight(int c) { return c == SV_PID; }
+
+struct Svc { std::wstring name, display, group; DWORD pid = 0, state = 0, controls = 0; };
+static std::vector<Svc> g_svcs;
+static int g_sSortCol = SV_NAME; static bool g_sSortAsc = true;
+static int g_sSelIdx = -1; static bool g_sHasSel = false, g_sInRefresh = false, g_sCurSel = false;
+static std::wstring g_sSelName;
+static SC_HANDLE g_scm = nullptr;
+static std::unordered_map<std::wstring, std::wstring> g_svcGroupCache;
+static DWORD g_svcTypeMask = SERVICE_WIN32 | 0x40 | 0x80;      // + per-user services (Windows 10)
+static const UINT WM_SVCERR = WM_APP + 3;
+
+static Svc* SSel() { return (g_sSelIdx >= 0 && g_sSelIdx < (int)g_svcs.size()) ? &g_svcs[g_sSelIdx] : nullptr; }
+
+// The "Group" column is the svchost group from the service's ImagePath ("... -k netsvcs").
+static std::wstring ServiceGroup(const std::wstring& name) {
+    auto it = g_svcGroupCache.find(name);
+    if (it != g_svcGroupCache.end()) return it->second;
+    std::wstring group, base = name;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        HKEY k;
+        std::wstring path = L"SYSTEM\\CurrentControlSet\\Services\\" + base;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
+            wchar_t b[1024]; DWORD sz = sizeof(b) - 2, ty = 0;
+            if (RegQueryValueExW(k, L"ImagePath", nullptr, &ty, (BYTE*)b, &sz) == ERROR_SUCCESS && (ty == REG_SZ || ty == REG_EXPAND_SZ)) {
+                b[sz / sizeof(wchar_t)] = 0;
+                std::wstring orig = b, low = Lower(orig);
+                size_t pos = low.find(L" -k ");
+                if (pos != std::wstring::npos) {
+                    size_t st = pos + 4, en = low.find_first_of(L" \"", st);
+                    group = orig.substr(st, en == std::wstring::npos ? std::wstring::npos : en - st);
+                }
+            }
+            RegCloseKey(k);
+            break;
+        }
+        size_t us = base.rfind(L'_');                        // per-user service instances: Name_1a2b3c
+        if (us == std::wstring::npos) break;
+        base = base.substr(0, us);
+    }
+    g_svcGroupCache[name] = group;
+    return group;
+}
+static const wchar_t* SvcStateText(DWORD s) {
+    switch (s) {
+        case SERVICE_RUNNING: return L"Running";
+        case SERVICE_STOPPED: return L"Stopped";
+        case SERVICE_START_PENDING: return L"Starting";
+        case SERVICE_STOP_PENDING: return L"Stopping";
+        case SERVICE_PAUSED: return L"Paused";
+        case SERVICE_PAUSE_PENDING: return L"Pausing";
+        case SERVICE_CONTINUE_PENDING: return L"Resuming";
+    }
+    return L"";
+}
+static bool SLess(const Svc& a, const Svc& b) {
+    int c = 0;
+    switch (g_sSortCol) {
+        case SV_NAME: c = _wcsicmp(a.name.c_str(), b.name.c_str()); break;
+        case SV_PID: c = a.pid < b.pid ? -1 : a.pid > b.pid ? 1 : 0; break;
+        case SV_DESC: c = _wcsicmp(a.display.c_str(), b.display.c_str()); break;
+        case SV_STATUS: c = _wcsicmp(SvcStateText(a.state), SvcStateText(b.state)); break;
+        case SV_GROUP: c = _wcsicmp(a.group.c_str(), b.group.c_str()); break;
+    }
+    if (!g_sSortAsc) c = -c;
+    if (c) return c < 0;
+    return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+}
+static void ServicesSample() {
+    if (!g_scm) g_scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!g_scm) return;
+    static std::vector<BYTE> buf(1 << 16);
+    DWORD need = 0, count = 0, resume = 0;
+    bool ok = false;
+    for (int attempt = 0; attempt < 4 && !ok; attempt++) {
+        resume = 0; count = 0; need = 0;
+        if (EnumServicesStatusExW(g_scm, SC_ENUM_PROCESS_INFO, g_svcTypeMask, SERVICE_STATE_ALL, buf.data(), (DWORD)buf.size(),
+                                  &need, &count, &resume, nullptr)) ok = true;
+        else {
+            DWORD err = GetLastError();
+            if (err == ERROR_MORE_DATA) buf.resize((size_t)need + 8192);
+            else if (err == ERROR_INVALID_PARAMETER && g_svcTypeMask != SERVICE_WIN32) g_svcTypeMask = SERVICE_WIN32;
+            else return;
+        }
+    }
+    if (!ok) return;
+    auto* e = (ENUM_SERVICE_STATUS_PROCESSW*)buf.data();
+    g_svcs.clear(); g_svcs.reserve(count);
+    for (DWORD i = 0; i < count; i++) {
+        DWORD type = e[i].ServiceStatusProcess.dwServiceType;
+        if ((type & 0x40) && !(type & 0x80)) continue;                 // per-user service templates aren't shown
+        Svc s;
+        s.name = e[i].lpServiceName; s.display = e[i].lpDisplayName ? e[i].lpDisplayName : L"";
+        s.state = e[i].ServiceStatusProcess.dwCurrentState; s.pid = e[i].ServiceStatusProcess.dwProcessId;
+        s.controls = e[i].ServiceStatusProcess.dwControlsAccepted;
+        s.group = ServiceGroup(s.name);
+        g_svcs.push_back(std::move(s));
+    }
+    std::sort(g_svcs.begin(), g_svcs.end(), SLess);
+}
+static void ServicesApply() {
+    g_sInRefresh = true;
+    ListView_SetItemCountEx(g_slist, (int)g_svcs.size(), LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+    int found = -1;
+    if (g_sHasSel) {
+        for (int i = 0; i < (int)g_svcs.size(); i++) if (g_svcs[i].name == g_sSelName) { found = i; break; }
+        if (found < 0) g_sHasSel = false;
+    }
+    if (found != g_sSelIdx) {
+        ListView_SetItemState(g_slist, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        if (found >= 0) ListView_SetItemState(g_slist, found, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    g_sSelIdx = found;
+    g_sInRefresh = false;
+    uint64_t hh = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { hh = (hh ^ v) * 1099511628211ull; };
+    mix(g_svcs.size());
+    for (const Svc& s : g_svcs) { mix(s.pid); mix(s.state); mix(s.name.size() * 131 + s.display.size()); mix(s.name.empty() ? 0 : s.name[0]); }
+    hh = hh * 31 + (uint64_t)g_sSortCol * 2 + (g_sSortAsc ? 1 : 0);
+    static uint64_t last = 0;
+    if (hh != last) { last = hh; InvalidateRect(g_slist, nullptr, FALSE); if (g_shdr) InvalidateRect(g_shdr, nullptr, FALSE); }
+}
+static void ServicesTick() { ServicesSample(); ServicesApply(); }
+static void ServicesEnter() { ServicesTick(); InvalidateRect(g_slist, nullptr, FALSE); }
+
+static void SCellText(const Svc& s, int col, wchar_t* b, int n) {
+    b[0] = 0;
+    switch (col) {
+        case SV_NAME: lstrcpynW(b, s.name.c_str(), n); break;
+        case SV_PID: if (s.pid) swprintf(b, n, L"%lu", (unsigned long)s.pid); break;
+        case SV_DESC: lstrcpynW(b, s.display.c_str(), n); break;
+        case SV_STATUS: lstrcpynW(b, SvcStateText(s.state), n); break;
+        case SV_GROUP: lstrcpynW(b, s.group.c_str(), n); break;
+    }
+}
+static void DrawSCell(NMLVCUSTOMDRAW* cd) {
+    HDC dc = cd->nmcd.hdc;
+    int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
+    if (idx < 0 || idx >= (int)g_svcs.size() || col < 0 || col >= SV_N) return;
+    RECT hr;
+    if (!Header_GetItemRect(g_shdr, col, &hr)) return;
+    POINT o = {0, 0}; MapWindowPoints(g_shdr, g_slist, &o, 1);
+    RECT ir;
+    if (!ListView_GetItemRect(g_slist, idx, &ir, LVIR_BOUNDS)) return;
+    RECT rc = {hr.left + o.x, ir.top, hr.right + o.x, ir.bottom};
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    const Svc& s = g_svcs[idx];
+    Fill(dc, rc, g_sCurSel ? C_SEL : C_LIST);
+    COLORREF fg = g_sCurSel ? RGB(255, 255, 255) : (s.state == SERVICE_STOPPED ? C_DIM : C_TEXT);
+    wchar_t buf[400];
+    SCellText(s, col, buf, 400);
+    RECT tr = rc;
+    if (SRight(col)) { tr.right -= S(10); Txt(dc, buf, tr, DT_VCENTER | DT_RIGHT, fg, g_font); }
+    else { tr.left += S(8); Txt(dc, buf, tr, DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS, fg, g_font); }
+}
+static LRESULT ServicesCustomDraw(NMLVCUSTOMDRAW* cd) {
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT:
+            g_sCurSel = (ListView_GetItemState(g_slist, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+            return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: DrawSCell(cd); return CDRF_SKIPDEFAULT;
+    }
+    return CDRF_DODEFAULT;
+}
+static PlainHdr g_sHdrCfg;
+static void ApplyServicesColumns() {
+    if (!g_slist) return;
+    for (int i = 0; i < SV_N; i++) ListView_SetColumnWidth(g_slist, i, S(kSColW[i]));
+}
+static void CreateServicesList(HWND parent) {
+    g_slist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
+                              LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
+    DarkWindow(g_slist);
+    SetWindowTheme(g_slist, L"DarkMode_Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(g_slist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(g_slist, C_LIST);
+    ListView_SetTextBkColor(g_slist, C_LIST);
+    ListView_SetTextColor(g_slist, C_TEXT);
+    for (int i = 0; i < SV_N; i++) {
+        LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
+        c.pszText = (LPWSTR)kSCols[i]; c.cx = S(kSColW[i]); c.iSubItem = i;
+        c.fmt = SRight(i) ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        ListView_InsertColumn(g_slist, i, &c);
+    }
+    g_shdr = ListView_GetHeader(g_slist);
+    g_sHdrCfg = {kSCols, SV_N, SRight, &g_sSortCol, &g_sSortAsc, -1};
+    SetWindowSubclass(g_shdr, PlainHeaderProc, 3, (DWORD_PTR)&g_sHdrCfg);
+}
+
+// ---- actions ----
+struct SvcOp { std::wstring name; int op; };       // 0 start, 1 stop, 2 restart
+static void SvcOpThread(SvcOp o) {                 // runs off the UI thread: starting a slow service can take many seconds
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    SC_HANDLE sv = scm ? OpenServiceW(scm, o.name.c_str(), SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS) : nullptr;
+    DWORD code = 0;
+    if (!sv) code = GetLastError();
+    else {
+        if (o.op == 1 || o.op == 2) {
+            SERVICE_STATUS st;
+            if (!ControlService(sv, SERVICE_CONTROL_STOP, &st)) code = GetLastError();
+            if (!code && o.op == 2) {
+                for (int i = 0; i < 300; i++) {            // wait up to 30 s for it to stop
+                    SERVICE_STATUS_PROCESS ssp; DWORD n = 0;
+                    if (!QueryServiceStatusEx(sv, SC_STATUS_PROCESS_INFO, (BYTE*)&ssp, sizeof ssp, &n)) break;
+                    if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+                    Sleep(100);
+                }
+            }
+        }
+        if (!code && (o.op == 0 || o.op == 2)) { if (!StartServiceW(sv, 0, nullptr)) code = GetLastError(); }
+    }
+    if (sv) CloseServiceHandle(sv);
+    if (scm) CloseServiceHandle(scm);
+    if (code) {
+        wchar_t sys[300] = L"";
+        FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, sys, 300, nullptr);
+        std::wstring* msg = new std::wstring(std::wstring(o.op == 1 ? L"Unable to stop the service \"" : o.op == 0 ? L"Unable to start the service \"" : L"Unable to restart the service \"") +
+                                             o.name + L"\".\n\n" + sys);
+        if (!g_main || !PostMessageW(g_main, WM_SVCERR, (WPARAM)msg, 0)) delete msg;
+    }
+}
+static void OpenServicesMsc() { ShellExecuteW(g_main, L"open", L"services.msc", nullptr, nullptr, SW_SHOW); }
+static void SvcGoToDetails() {
+    Svc* s = SSel();
+    if (!s || !s->pid) return;
+    auto it = g_procs.find(s->pid);
+    if (it == g_procs.end()) return;
+    g_dHasSel = true; g_dSelPid = s->pid; g_dSelCreate = it->second->create;
+    SetTab(5);
+    if (g_dSelIdx >= 0) ListView_EnsureVisible(g_dlist, g_dSelIdx, FALSE);
+}
+static void SvcFromDetails() {          // Details tab -> first service hosted by the selected process
+    Proc* p = DSel();
+    if (!p || !p->pid) return;
+    DWORD pid = p->pid;
+    ServicesSample();
+    g_sHasSel = false;
+    for (const Svc& sv : g_svcs) if (sv.pid == pid) { g_sHasSel = true; g_sSelName = sv.name; break; }
+    g_sSelIdx = -1;
+    ListView_SetItemState(g_slist, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    SetTab(6);
+    if (g_sSelIdx >= 0) ListView_EnsureVisible(g_slist, g_sSelIdx, FALSE);
+}
+static void ServicesCommand(int id) {
+    Svc* s = SSel();
+    switch (id) {
+        case IDM_S_START: if (s) std::thread(SvcOpThread, SvcOp{s->name, 0}).detach(); break;
+        case IDM_S_STOP: if (s) std::thread(SvcOpThread, SvcOp{s->name, 1}).detach(); break;
+        case IDM_S_RESTART: if (s) std::thread(SvcOpThread, SvcOp{s->name, 2}).detach(); break;
+        case IDM_S_OPEN: OpenServicesMsc(); break;
+        case IDM_S_SEARCH:
+            if (s) {
+                std::wstring q = L"https://www.bing.com/search?q=";
+                for (wchar_t ch : s->display.empty() ? s->name : s->display) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
+                ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+            }
+            break;
+        case IDM_S_GOTO: SvcGoToDetails(); break;
+        case IDM_S_FROMDETAILS: SvcFromDetails(); break;
+    }
+}
+static void SShowContext(POINT screen) {
+    Svc* s = SSel();
+    if (!s) return;
+    bool running = s->state == SERVICE_RUNNING || s->state == SERVICE_PAUSED;
+    bool canStop = running && (s->controls & SERVICE_ACCEPT_STOP);
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (s->state == SERVICE_STOPPED ? 0 : MF_GRAYED), IDM_S_START, L"Start");
+    AppendMenuW(m, MF_STRING | (canStop ? 0 : MF_GRAYED), IDM_S_STOP, L"Stop");
+    AppendMenuW(m, MF_STRING | (canStop ? 0 : MF_GRAYED), IDM_S_RESTART, L"Restart");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_S_OPEN, L"Open Services");
+    AppendMenuW(m, MF_STRING, IDM_S_SEARCH, L"Search online");
+    AppendMenuW(m, MF_STRING | (s->pid ? 0 : MF_GRAYED), IDM_S_GOTO, L"Go to details");
+    int cmd = TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, screen.x, screen.y, 0, g_main, nullptr);
+    DestroyMenu(m);
+    if (cmd) DoCommand(cmd);
+}
+static LRESULT OnNotifyServices(NMHDR* nm) {
+    switch (nm->code) {
+        case NM_CUSTOMDRAW: return ServicesCustomDraw((NMLVCUSTOMDRAW*)nm);
+        case LVN_GETDISPINFOW: {
+            NMLVDISPINFOW* di = (NMLVDISPINFOW*)nm;
+            if ((di->item.mask & LVIF_TEXT) && di->item.iItem >= 0 && di->item.iItem < (int)g_svcs.size())
+                SCellText(g_svcs[di->item.iItem], di->item.iSubItem, di->item.pszText, di->item.cchTextMax);
+            return 0;
+        }
+        case LVN_ODFINDITEMW: return -1;
+        case LVN_COLUMNCLICK: {
+            int c = ((NMLISTVIEW*)nm)->iSubItem;
+            if (c == g_sSortCol) g_sSortAsc = !g_sSortAsc; else { g_sSortCol = c; g_sSortAsc = true; }
+            std::sort(g_svcs.begin(), g_svcs.end(), SLess);
+            ServicesApply();
+            return 0;
+        }
+        case LVN_ITEMCHANGED: {
+            if (g_sInRefresh) return 0;
+            NMLISTVIEW* n = (NMLISTVIEW*)nm;
+            if (!(n->uChanged & LVIF_STATE)) return 0;
+            if (n->uNewState & LVIS_SELECTED) {
+                if (n->iItem >= 0 && n->iItem < (int)g_svcs.size()) { g_sSelIdx = n->iItem; g_sHasSel = true; g_sSelName = g_svcs[n->iItem].name; }
+            } else if (n->iItem == -1 || n->iItem == g_sSelIdx) { g_sHasSel = false; g_sSelIdx = -1; }
+            return 0;
+        }
+        case NM_RCLICK: {
+            NMITEMACTIVATE* ia = (NMITEMACTIVATE*)nm;
+            LVHITTESTINFO hti{}; hti.pt = ia->ptAction;
+            if (ListView_HitTest(g_slist, &hti) >= 0 && hti.iItem >= 0) {
+                ListView_SetItemState(g_slist, hti.iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                POINT p; GetCursorPos(&p); SShowContext(p);
+            }
+            return 0;
+        }
+        case LVN_KEYDOWN:
+            if (((NMLVKEYDOWN*)nm)->wVKey == VK_F5) Refresh();
+            return 0;
+    }
+    return 0;
+}
+
 static RECT BtnRect(int which) {
     RECT c; GetClientRect(g_main, &c);
     int h = S(28), y = c.bottom - g_bottomH + (g_bottomH - h) / 2;
@@ -2371,13 +2720,16 @@ static void PaintMain(HDC dc, const RECT& paint) {
         MemDC m(dc, bot);
         Fill(m.dc, bot, C_CHROME);
         RECT ln = {bot.left, bot.top, bot.right, bot.top + 1}; Fill(m.dc, ln, C_LINE);
-        if (g_tab == 0 || g_tab == 5) {
+        if (g_tab == 0 || g_tab == 5 || g_tab == 6) {
             if (g_tab == 0) DrawButton(m.dc, BtnRect(0), g_simple ? L"More details" : L"Fewer details", true, g_hotBtn == 0, g_downBtn == 0, g_simple ? 1 : 0);
-            bool en = EndEnabled();
-            DrawButton(m.dc, BtnRect(1), L"End task", en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
+            if (g_tab == 6) DrawButton(m.dc, BtnRect(1), L"Open Services", true, g_hotBtn == 1, g_downBtn == 1, -1);
+            else {
+                bool en = EndEnabled();
+                DrawButton(m.dc, BtnRect(1), L"End task", en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
+            }
         }
     }
-    if (g_tab != 0 && g_tab != 5) {
+    if (g_tab != 0 && g_tab != 5 && g_tab != 6) {
         RECT ct = {0, g_menuH + g_tabH, c.right, c.bottom - g_bottomH};
         if (IntersectRect(&tmp, &paint, &ct)) {
             if (g_tab == 1) { MemDC m(dc, tmp); PaintPerf(m.dc, ct); }
@@ -2445,6 +2797,7 @@ static void RunDialog() {
 }
 static void DoCommand(int id) {
     if (id >= IDM_D_END && id <= IDM_D_PROPS) { DetailsCommand(id); return; }
+    if (id >= IDM_S_START && id <= IDM_S_FROMDETAILS) { ServicesCommand(id); return; }
     switch (id) {
         case IDM_RUN: RunDialog(); break;
         case IDM_EXIT: DestroyWindow(g_main); break;
@@ -2606,10 +2959,10 @@ static LRESULT OnNotify(NMHDR* nm) {
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
-    if (g_tab != 0 && g_tab != 5) return -1;
+    if (g_tab != 0 && g_tab != 5 && g_tab != 6) return -1;
     RECT a = BtnRect(0), b = BtnRect(1);
     if (g_tab == 0 && PtInRect(&a, p)) return 0;
-    if (PtInRect(&b, p) && EndEnabled()) return 1;
+    if (PtInRect(&b, p) && (g_tab == 6 || EndEnabled())) return 1;
     return -1;
 }
 
@@ -2639,6 +2992,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_hdr = ListView_GetHeader(g_list);
             SetWindowSubclass(g_hdr, HeaderProc, 1, 0);
             CreateDetailsList(h);
+            CreateServicesList(h);
             RebuildGdi();                                   // now also fonts + row height for the lists
             ComputeChrome();
 
@@ -2679,6 +3033,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetWindowPos(h, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
             if (!g_simple) ApplyColumnDefaults();
             ApplyDetailsColumns();
+            ApplyServicesColumns();
             Layout();
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -2693,6 +3048,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_SETFOCUS:
             if (g_tab == 0 && g_list) SetFocus(g_list);
             else if (g_tab == 5 && g_dlist) SetFocus(g_dlist);
+            else if (g_tab == 6 && g_slist) SetFocus(g_slist);
             return 0;
         case WM_TIMER:
             if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); return 0; }
@@ -2704,9 +3060,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_NOTIFY: {
             NMHDR* nm = (NMHDR*)l;
             if (g_dlist && nm->hwndFrom == g_dlist) return OnNotifyDetails(nm);
+            if (g_slist && nm->hwndFrom == g_slist) return OnNotifyServices(nm);
             return OnNotify(nm);
         }
         case WM_COMMAND: DoCommand((int)LOWORD(w)); return 0;
+        case WM_SVCERR: {
+            std::unique_ptr<std::wstring> msg((std::wstring*)w);
+            MessageBoxW(h, msg->c_str(), L"Task Manager", MB_OK | MB_ICONERROR);
+            return 0;
+        }
         case WM_RESOLVED: {
             std::unique_ptr<Res> r((Res*)w);
             auto it = g_procs.find(r->pid);
@@ -2752,7 +3114,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 int b = g_downBtn; g_downBtn = -1; ReleaseCapture();
                 RECT br = BotRect(); InvalidateRect(h, &br, FALSE);
-                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_tab == 5) DEndTask(); else EndSelectedTask(); }
+                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_tab == 5) DEndTask(); else if (g_tab == 6) OpenServicesMsc(); else EndSelectedTask(); }
             }
             return 0;
         case WM_RBUTTONUP:
