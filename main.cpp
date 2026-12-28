@@ -304,7 +304,22 @@ static LONGLONG g_qpcFreq, g_prevQpc;
 static int g_nCpu = 1;
 static std::wstring g_sysDir;
 
+static void SearchOnline(const std::wstring& what) {       // percent-encode (UTF-8) so &, #, + etc. survive
+    char u[1024];
+    int n = WideCharToMultiByte(CP_UTF8, 0, what.c_str(), -1, u, sizeof u, nullptr, nullptr);
+    std::wstring q = L"https://www.bing.com/search?q=";
+    for (int i = 0; i + 1 < n; i++) {
+        unsigned char ch = (unsigned char)u[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_') q += (wchar_t)ch;
+        else { wchar_t h[4]; swprintf(h, 4, L"%%%02X", ch); q += h; }
+    }
+    ShellExecuteW(nullptr, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+}
 static std::wstring Lower(std::wstring s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
+static bool SameProc(DWORD pid, LONGLONG create) {      // is it still the same process (not exited / PID reused)?
+    auto it = g_procs.find(pid);
+    return it != g_procs.end() && it->second->create == create;
+}
 static std::wstring QueryPath(DWORD pid) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return L"";
@@ -369,7 +384,8 @@ static std::thread g_etwThread;
 static bool g_etwOk = false;
 static const GUID kTcpIp = {0x9a280ac0, 0xc8e0, 0x11d1, {0x84, 0xe2, 0x00, 0xc0, 0x4f, 0xb9, 0x98, 0xa2}};
 static const GUID kUdpIp = {0xbf3a50c5, 0xa9c9, 0x4988, {0xa0, 0x05, 0x2d, 0xf0, 0xb7, 0xc8, 0x0f, 0x80}};
-static const GUID kSysTrace = {0x9e814aad, 0x3204, 0x11d2, {0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39}};
+static const GUID kSession = {0x6d1f3c2a, 0x8b4e, 0x4d57, {0x9c, 0x1a, 0x5e, 0x2f, 0x7a, 0x90, 0xb3, 0x41}};
+static const wchar_t kSessionName[] = L"TaskMgrDarkNet";
 
 struct PropBuf {
     alignas(8) BYTE b[sizeof(EVENT_TRACE_PROPERTIES) + 512];
@@ -378,10 +394,10 @@ struct PropBuf {
         memset(b, 0, sizeof b);
         EVENT_TRACE_PROPERTIES* t = p();
         t->Wnode.BufferSize = sizeof b;
-        t->Wnode.Guid = kSysTrace;
+        t->Wnode.Guid = kSession;
         t->Wnode.ClientContext = 1;
         t->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        t->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        t->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | 0x02000000;      // EVENT_TRACE_SYSTEM_LOGGER_MODE
         t->EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
         t->FlushTimer = 1;
         t->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
@@ -399,15 +415,19 @@ static void WINAPI EtwCb(PEVENT_RECORD r) {
 }
 static void StartEtw() {
     PropBuf pb; pb.init();
-    ULONG st = StartTraceW(&g_session, KERNEL_LOGGER_NAMEW, pb.p());
-    if (st != ERROR_SUCCESS) return;       // not elevated, or another kernel logger owns the name
+    ULONG st = StartTraceW(&g_session, kSessionName, pb.p());
+    if (st == ERROR_ALREADY_EXISTS) {                  // left over from a run that didn't shut down cleanly
+        PropBuf q; q.init(); ControlTraceW(0, kSessionName, q.p(), EVENT_TRACE_CONTROL_STOP);
+        pb.init(); st = StartTraceW(&g_session, kSessionName, pb.p());
+    }
+    if (st != ERROR_SUCCESS) return;                   // not elevated
     EVENT_TRACE_LOGFILEW lf{};
-    lf.LoggerName = (LPWSTR)KERNEL_LOGGER_NAMEW;
+    lf.LoggerName = (LPWSTR)kSessionName;
     lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
     lf.EventRecordCallback = EtwCb;
     g_trace = OpenTraceW(&lf);
     if (g_trace == INVALID_PROCESSTRACE_HANDLE) {
-        PropBuf q; q.init(); ControlTraceW(g_session, KERNEL_LOGGER_NAMEW, q.p(), EVENT_TRACE_CONTROL_STOP);
+        PropBuf q; q.init(); ControlTraceW(g_session, kSessionName, q.p(), EVENT_TRACE_CONTROL_STOP);
         g_session = 0; return;
     }
     g_etwOk = true;
@@ -416,7 +436,7 @@ static void StartEtw() {
 static void StopEtw() {
     if (!g_session) return;
     PropBuf q; q.init();
-    ControlTraceW(g_session, KERNEL_LOGGER_NAMEW, q.p(), EVENT_TRACE_CONTROL_STOP);
+    ControlTraceW(g_session, kSessionName, q.p(), EVENT_TRACE_CONTROL_STOP);
     if (g_trace != INVALID_PROCESSTRACE_HANDLE) CloseTrace(g_trace);
     if (g_etwThread.joinable()) g_etwThread.join();
     g_session = 0;
@@ -738,7 +758,7 @@ static void Sample() {
         else { it->second->seen = false; ++it; }
     }
 
-    if (g_tab == 0 || g_tab == 5) RefreshWindows();   // window info is only needed by the Processes / Details tabs
+    if (g_tab == 0 || g_tab == 4 || g_tab == 5) RefreshWindows();   // window info is only needed by the Processes / Details tabs
 
     // totals ---------------------------------------------------------------
     FILETIME fi, fk, fu;
@@ -856,7 +876,7 @@ static void LoadSmbios() {   // memory speed / slots / form factor from the SMBI
                 used++; form = p[0x0E];
                 unsigned sp = l >= 0x17 ? *(const WORD*)(p + 0x15) : 0;
                 unsigned cs = l >= 0x22 ? *(const WORD*)(p + 0x20) : 0;
-                unsigned s = cs ? cs : sp;
+                unsigned s = (cs && cs != 0xFFFF) ? cs : (sp != 0xFFFF ? sp : 0);
                 if (s > speed) speed = s;
             }
         }
@@ -1340,6 +1360,7 @@ static void ApplyRows() {
         mix((uint64_t)r.kind | ((uint64_t)r.group << 8) | ((uint64_t)r.count << 16) |
             ((uint64_t)(r.hung ? 1 : 0) << 40) | ((uint64_t)(r.expanded ? 1 : 0) << 41));
         mix(r.p ? r.p->pid : 0); mix((uint64_t)r.aux);
+        if (r.kind == 4) mix(g_users[r.user].disconnected ? 1 : 0);
         mix((uint64_t)(r.cpu * 10.0 + 0.5)); mix((r.mem * 10) >> 20);
         mix((uint64_t)(r.disk * 10.0 + 0.5)); mix((uint64_t)(r.net * 10.0 + 0.5));
     }
@@ -1648,10 +1669,11 @@ static void SetTab(int t) {
     ShowWindow(g_slist, t == 6 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_blist, t == 3 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_alist, t == 2 ? SW_SHOW : SW_HIDE);
+    if (t == 0) g_groupByType = g_groupPref && g_sortCol == 0;
     if (t == 0 || t == 4) {          // Processes and Users share one list
         g_inRefresh = true; ListView_SetItemState(g_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED); g_inRefresh = false;
         g_sel.has = false; g_selIdx = -1;
-        if (t == 0) RefreshWindows();
+        RefreshWindows();
         Rebuild();
         InvalidateRect(g_list, nullptr, FALSE); InvalidateRect(g_hdr, nullptr, FALSE);
         SetFocus(g_list);
@@ -2017,9 +2039,7 @@ static void DOpenLocation() {
 static void DSearchOnline() {
     Proc* p = DSel();
     if (!p) return;
-    std::wstring q = L"https://www.bing.com/search?q=";
-    for (wchar_t ch : p->image) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
-    ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+    SearchOnline(p->image);
 }
 static void DProperties() {
     Proc* p = DSel();
@@ -2039,20 +2059,23 @@ static bool DKill(DWORD pid) {
 static void DEndTask() {
     Proc* p = DSel();
     if (!p || p->pid == 0) return;
+    const DWORD pid = p->pid; const LONGLONG created = p->create;
     if (MessageBoxW(g_main, L"WARNING: Terminating a process can cause undesired results including loss of data and system "
                             L"instability. The process will be given no chance to save its state or data before it is terminated. "
                             L"Are you sure you want to terminate the process?",
                     L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
-    if (!DKill(p->pid)) MessageBoxW(g_main, L"Unable to terminate process.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
+    if (SameProc(pid, created) && !DKill(pid)) MessageBoxW(g_main, L"Unable to terminate process.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
 }
 static void DEndTree() {
     Proc* p = DSel();
     if (!p || p->pid == 0) return;
+    const DWORD pid = p->pid; const LONGLONG created = p->create;
     if (MessageBoxW(g_main, L"WARNING: Terminating a process tree can cause undesired results including loss of data and system "
                             L"instability. The processes will be given no chance to save their state or data before they are "
                             L"terminated. Are you sure you want to terminate the process tree?",
                     L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
-    std::vector<Proc*> order; order.push_back(p);
+    if (!SameProc(pid, created)) return;
+    std::vector<Proc*> order; order.push_back(g_procs[pid].get());
     for (size_t i = 0; i < order.size(); i++) {                 // children = processes whose parent is this one and that started later
         Proc* cur = order[i];
         for (auto& kv : g_procs) {
@@ -2071,10 +2094,12 @@ static const wchar_t* kPrioName[6] = {L"Realtime", L"High", L"Above normal", L"N
 static void DSetPriority(int i) {
     Proc* p = DSel();
     if (!p || p->pid == 0) return;
+    const DWORD pid = p->pid; const LONGLONG created = p->create;
     if (MessageBoxW(g_main, L"Changing the priority class of this process may cause undesired results including system "
                             L"instability. Are you sure you want to change the priority class?",
                     L"Change priority class", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
-    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, p->pid);
+    if (!SameProc(pid, created)) return;
+    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid);
     if (!h || !SetPriorityClass(h, kPrioClass[i]))
         MessageBoxW(g_main, L"Unable to change the priority.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
     if (h) CloseHandle(h);
@@ -2458,9 +2483,7 @@ static void ServicesCommand(int id) {
         case IDM_S_OPEN: OpenServicesMsc(); break;
         case IDM_S_SEARCH:
             if (s) {
-                std::wstring q = L"https://www.bing.com/search?q=";
-                for (wchar_t ch : s->display.empty() ? s->name : s->display) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
-                ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+                SearchOnline(s->display.empty() ? s->name : s->display);
             }
             break;
         case IDM_S_GOTO: SvcGoToDetails(); break;
@@ -2860,9 +2883,7 @@ static void StartupCommand(int id) {
         std::wstring a = L"/select,\"" + s->path + L"\"";
         ShellExecuteW(g_main, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOW);
     } else if (id == IDM_B_SEARCH) {
-        std::wstring q = L"https://www.bing.com/search?q=";
-        for (wchar_t ch : s->name) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
-        ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+        SearchOnline(s->name);
     } else if (id == IDM_B_PROPS && !s->path.empty()) {
         SHELLEXECUTEINFOW sei{sizeof sei};
         sei.fMask = SEE_MASK_INVOKEIDLIST; sei.hwnd = g_main; sei.lpVerb = L"properties";
@@ -3071,9 +3092,7 @@ static void HistoryCommand(int id) {
         std::wstring a = L"/select,\"" + u->path + L"\"";
         ShellExecuteW(g_main, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOW);
     } else if (id == IDM_A_SEARCH) {
-        std::wstring q = L"https://www.bing.com/search?q=";
-        for (wchar_t ch : u->name) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
-        ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+        SearchOnline(u->name);
     } else if (id == IDM_A_PROPS && !u->path.empty()) {
         SHELLEXECUTEINFOW sei{sizeof sei};
         sei.fMask = SEE_MASK_INVOKEIDLIST; sei.hwnd = g_main; sei.lpVerb = L"properties";
@@ -3713,13 +3732,16 @@ static void EndSelectedTask() {
         }
         if (posted) return;
     }
+    std::vector<std::pair<DWORD, LONGLONG>> ids;                 // copy now: rows can change while the dialog is open
+    for (Proc* t : targets) ids.push_back({t->pid, t->create});
     if (r.p->isWin && r.kind != 1) {
         if (MessageBoxW(g_main, L"Ending a Windows process can make the system unstable or shut it down immediately, "
                                 L"and unsaved data will be lost.\n\nEnd it anyway?",
                         L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     }
-    for (Proc* t : targets) {
-        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, t->pid);
+    for (auto& t : ids) {
+        if (!SameProc(t.first, t.second)) continue;
+        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, t.first);
         if (h) { TerminateProcess(h, 1); CloseHandle(h); }
     }
 }
@@ -3764,9 +3786,7 @@ static void DoCommand(int id) {
             break;
         case IDM_SEARCH:
             if (EndEnabled()) {
-                std::wstring q = L"https://www.bing.com/search?q=";
-                for (wchar_t ch : g_rows[g_selIdx].p->image) q += (ch == L' ') ? std::wstring(L"%20") : std::wstring(1, ch);
-                ShellExecuteW(g_main, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
+                SearchOnline(g_rows[g_selIdx].p->image);
             }
             break;
         case IDM_PROPS:
