@@ -1623,20 +1623,7 @@ static void SetSimple(bool s) {
         Layout();
         SetTab(g_prevTab);
     }
-    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
-}
-        MoveFit(cur.left, cur.top, w, h);
-    } else {
-        g_smallRc = cur;
-        g_simple = false;
-        SetWindowLongPtrW(g_list, GWL_STYLE, st & ~(LONG_PTR)LVS_NOCOLUMNHEADER);
-        for (int i = 0; i < 6; i++) ListView_SetColumnWidth(g_list, i, g_colW[i]);
-        ApplyChromeMetrics(); ComputeChrome();
-        MoveFit(cur.left, cur.top, g_fullRc.right - g_fullRc.left, g_fullRc.bottom - g_fullRc.top);
-        Layout();
-        SetTab(g_prevTab);
-    }
-    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+        RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 static void SwitchToApp() {                                   
     if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || g_rows[g_selIdx].kind != 1) return;
@@ -1647,6 +1634,7 @@ static void SwitchToApp() {
         if (IsIconic(w.hwnd)) ShowWindowAsync(w.hwnd, SW_RESTORE);
         SetForegroundWindow(w.hwnd);
         return;
+    }
 }
 static void DoCommand(int id);
 enum { DC_NAME, DC_PID, DC_STATUS, DC_USER, DC_CPU, DC_CPUTIME, DC_MEM, DC_THREADS, DC_PRIO, DC_ARCH, DC_DESC, DC_N };
