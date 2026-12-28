@@ -1633,12 +1633,10 @@ static void SetSimple(bool s) {
         for (int i = 0; i < 6; i++) ListView_SetColumnWidth(g_list, i, g_colW[i]);
         ApplyChromeMetrics(); ComputeChrome();
         MoveFit(cur.left, cur.top, g_fullRc.right - g_fullRc.left, g_fullRc.bottom - g_fullRc.top);
+        Layout();
+        SetTab(g_prevTab);
     }
-    Layout();
-    Rebuild();
-    if (!s && g_prevTab != 0) SetTab(g_prevTab);
-    InvalidateRect(g_main, nullptr, FALSE);
-    InvalidateRect(g_list, nullptr, FALSE);
+    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 static void SwitchToApp() {                                   
     if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || g_rows[g_selIdx].kind != 1) return;
@@ -1649,7 +1647,6 @@ static void SwitchToApp() {
         if (IsIconic(w.hwnd)) ShowWindowAsync(w.hwnd, SW_RESTORE);
         SetForegroundWindow(w.hwnd);
         return;
-    }
 }
 static void DoCommand(int id);
 enum { DC_NAME, DC_PID, DC_STATUS, DC_USER, DC_CPU, DC_CPUTIME, DC_MEM, DC_THREADS, DC_PRIO, DC_ARCH, DC_DESC, DC_N };
