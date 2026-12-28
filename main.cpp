@@ -1,24 +1,3 @@
-// =============================================================================
-//  TaskMgrDark  -  a lightweight, dark-mode take on the Windows 10 Task Manager
-//                  (Processes tab).  Pure Win32 + GDI, no frameworks, no CRT
-//                  heavy lifting, one NtQuerySystemInformation call per refresh.
-//
-//  Build (x64 Native Tools Command Prompt):  build.bat
-//      cl /O2 /GL /MT /EHsc /std:c++17 main.cpp /Fe:TaskMgrDark.exe /link /SUBSYSTEM:WINDOWS /LTCG
-//
-//  Data sources
-//    CPU     : per-process kernel+user time deltas (SystemProcessInformation)
-//              total from GetSystemTimes
-//    Memory  : private working set per process, % physical memory in use
-//    Disk    : per-process I/O byte deltas (read+write transfer counts),
-//              total "active time" from IOCTL_DISK_PERFORMANCE (idle time)
-//    Performance tab: CPU / Memory / Disk / Network / GPU graphs (60 s history), data only
-//              gathered while that tab is open (GPU via PDH "GPU Engine" counters + DXGI)
-//    Network : per-process via ETW (NT Kernel Logger, TCP/UDP send/recv) -
-//              needs administrator rights; total utilisation from GetIfTable2
-//
-//  Heat-map colours (the "red when busy" tint, now purple) live in kHeat below.
-// =============================================================================
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -52,7 +31,6 @@
 #include <wmistr.h>
 #include <evntrace.h>
 #include <evntcons.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -69,7 +47,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -89,10 +66,8 @@
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(linker, "/MANIFESTUAC:\"level='highestAvailable' uiAccess='false'\"")
-
-// ------------------------------------------------------------------ theme ----
-static const COLORREF C_CHROME = RGB(32, 32, 32);     // menu / tabs / bottom bar / header
-static const COLORREF C_LIST   = RGB(25, 25, 25);     // list background
+static const COLORREF C_CHROME = RGB(32, 32, 32);     
+static const COLORREF C_LIST   = RGB(25, 25, 25);     
 static const COLORREF C_TEXT   = RGB(235, 235, 235);
 static const COLORREF C_DIM    = RGB(160, 160, 160);
 static const COLORREF C_LINE   = RGB(62, 62, 62);
@@ -100,8 +75,6 @@ static const COLORREF C_HOT    = RGB(52, 52, 52);
 static const COLORREF C_SEL    = RGB(38, 79, 120);
 static const COLORREF C_GROUP  = RGB(96, 165, 250);
 static const COLORREF C_ACCENT = RGB(76, 140, 230);
-
-// Heat-map ramp: low usage -> faint amber, medium -> orange-brown, high -> PURPLE.
 struct HeatStop { float t; int r, g, b; };
 static const HeatStop kHeat[] = {
     {0.00f,  48,  42,  24},
@@ -109,7 +82,6 @@ static const HeatStop kHeat[] = {
     {0.65f, 122,  48, 108},
     {1.00f, 150,  62, 214},
 };
-
 static COLORREF Heat(float t) {
     t = std::min(1.f, std::max(0.f, t));
     const int n = (int)(sizeof(kHeat) / sizeof(kHeat[0]));
@@ -126,7 +98,6 @@ static COLORREF Heat(float t) {
 static COLORREF Brighten(COLORREF c, int d) {
     return RGB(std::min(255, GetRValue(c) + d), std::min(255, GetGValue(c) + d), std::min(255, GetBValue(c) + d));
 }
-// value -> 0..1 heat
 static float TCpu(double v)  { return v <= 0.04 ? 0.f : (float)std::min(1.0, std::sqrt(v / 100.0)); }
 static float TMem(ULONGLONG b) {
     double mb = (double)b / 1048576.0;
@@ -136,8 +107,6 @@ static float TMem(ULONGLONG b) {
 static float TDisk(double mbps) { return mbps <= 0.01 ? 0.f : (float)std::min(1.0, std::sqrt(mbps / 30.0)); }
 static float TNet(double mbit)  { return mbit <= 0.01 ? 0.f : (float)std::min(1.0, std::sqrt(mbit / 100.0)); }
 static float THdr(double pct)   { return pct <= 0.0 ? 0.f : (float)std::min(1.0, std::sqrt(pct / 100.0)); }
-
-// ---------------------------------------------------------------- globals ----
 enum {
     ID_TIMER = 1, ID_TIMER_ETW = 2,
     IDM_RUN = 100, IDM_EXIT, IDM_TOP, IDM_REFRESH,
@@ -154,12 +123,10 @@ enum {
     IDM_SWITCH, IDM_GROUPTYPE
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
-
 static HINSTANCE g_inst;
-static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr, g_blist, g_bhdr, g_alist, g_ahdr;   // d=Details s=Services b=Startup a=App history
+static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr, g_blist, g_bhdr, g_alist, g_ahdr;   
 static int  g_dpi = 96;
 static inline int S(int v) { return MulDiv(v, g_dpi, 96); }
-
 static HFONT g_font, g_fontB, g_fontPct, g_fontTitle, g_fontNum;
 static HPEN  g_penChev;
 static HIMAGELIST g_sysIL;
@@ -173,10 +140,9 @@ static void StartupEnter();
 static void HistoryApply();
 static void HistoryEnter();
 static void SetSimple(bool s);
-static int g_userIcon = -1;            // Users tab
-static HICON g_svcIcon = nullptr;      // Services tab gear
+static int g_userIcon = -1;            
+static HICON g_svcIcon = nullptr;      
 static void SetTab(int t);
-
 static const wchar_t* kMenus[] = {L"File", L"Options", L"View"};
 static const wchar_t* kTabs[]  = {L"Processes", L"Performance", L"App history", L"Startup", L"Users", L"Details", L"Services"};
 static const wchar_t* kCols[]  = {L"Name", L"Status", L"CPU", L"Memory", L"Disk", L"Network"};
@@ -186,29 +152,23 @@ static int g_colW[6];
 static RECT g_menuRc[3], g_tabRc[7];
 static int g_tab = 0, g_hotTab = -1, g_hotMenu = -1, g_menuOpen = -1, g_hotBtn = -1, g_downBtn = -1;
 static bool g_trackingMouse = false;
-
 static bool g_topmost = false, g_simple = false;
 static UINT g_interval = 1000;
 static bool g_paused = false, g_firstTick = true, g_timerSuspended = false;
-static bool g_groupByType = true;              // View > Group by type (Processes tab)
-static bool g_groupPref = true;                // the user's menu choice; sorting by another column ungroups for a while
-static bool g_summary = false;                 // Performance tab 'graph summary' (small) view
+static bool g_groupByType = true;              
+static bool g_groupPref = true;                
+static bool g_summary = false;                 
 static RECT g_savedRc = {0, 0, 0, 0};
 static int  g_speedCmd = IDM_SPEED_NORMAL;
-
 static int  g_sortCol = 0;
 static bool g_sortAsc = true;
 static bool g_groupCollapsed[3] = {false, false, false};
 static bool g_expandAllPending = false;
 static std::unordered_set<std::wstring> g_expanded;
-
-// header numbers
 static double g_hdrPct[4];
 static float  g_hdrT[4];
 static wchar_t g_hdrTxt[4][16];
 static int g_hdrHot = -1;
-
-// --------------------------------------------------------------- GDI utils ----
 static inline void Fill(HDC dc, const RECT& r, COLORREF c) {
     SetBkColor(dc, c);
     ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &r, nullptr, 0, nullptr);
@@ -225,7 +185,7 @@ static void Txt(HDC dc, const wchar_t* s, RECT r, UINT fl, COLORREF c, HFONT f) 
     SetBkMode(dc, TRANSPARENT);
     DrawTextW(dc, s, -1, &r, fl | DT_SINGLELINE | DT_NOPREFIX);
 }
-static void Chevron(HDC dc, int x, int y, int s, int dir /*0 right,1 down,2 up*/) {
+static void Chevron(HDC dc, int x, int y, int s, int dir ) {
     HGDIOBJ o = SelectObject(dc, g_penChev);
     POINT p[3];
     if (dir == 0)      { p[0] = {x, y};         p[1] = {x + s, y + s};     p[2] = {x, y + 2 * s}; }
@@ -248,12 +208,10 @@ struct MemDC {
         SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc);
     }
 };
-
-// ------------------------------------------------------------ NT structures ----
 typedef LONG NTSTATUS;
 typedef NTSTATUS(NTAPI* PFN_NtQSI)(ULONG, PVOID, ULONG, PULONG);
 struct NT_USTR { USHORT Length, MaximumLength; PWSTR Buffer; };
-struct SPI {  // SYSTEM_PROCESS_INFORMATION (Win10/11 layout)
+struct SPI {  
     ULONG NextEntryOffset, NumberOfThreads;
     LARGE_INTEGER WorkingSetPrivateSize;
     ULONG HardFaultCount, NumberOfThreadsHighWatermark;
@@ -271,8 +229,6 @@ struct SPI {  // SYSTEM_PROCESS_INFORMATION (Win10/11 layout)
     LARGE_INTEGER ReadOperationCount, WriteOperationCount, OtherOperationCount,
                   ReadTransferCount, WriteTransferCount, OtherTransferCount;
 };
-
-// ---------------------------------------------------------- process model ----
 struct Proc {
     DWORD pid = 0, ppid = 0, session = 0;
     LONGLONG create = 0;
@@ -281,11 +237,11 @@ struct Proc {
     bool seen = false, hasWin = false, hung = false, isWin = false;
     ULONGLONG cpuPrev = 0, ioPrev = 0, mem = 0;
     double cpu = 0, disk = 0, net = 0;
-    std::wstring user, desc; bool userTried = false; int arch = 0;   // Details tab: arch 1=x86 2=x64 3=ARM64
+    std::wstring user, desc; bool userTried = false; int arch = 0;   
     LONG basePrio = 8; ULONG threads = 0, handles = 0;
 };
 struct Row {
-    uint8_t kind = 0;      // 0 group header, 1 app, 2 process, 3 child of app
+    uint8_t kind = 0;      
     uint8_t group = 0;
     bool expandable = false, expanded = false, hung = false;
     int count = 1, aux = 0, user = -1;
@@ -294,7 +250,6 @@ struct Row {
     ULONGLONG mem = 0;
 };
 struct WinRef { DWORD pid; HWND hwnd; };
-
 static std::unordered_map<DWORD, std::unique_ptr<Proc>> g_procs;
 static std::vector<Row> g_rows;
 static std::vector<WinRef> g_wins;
@@ -303,8 +258,7 @@ static BYTE* g_buf; static size_t g_bufSize = 1 << 20;
 static LONGLONG g_qpcFreq, g_prevQpc;
 static int g_nCpu = 1;
 static std::wstring g_sysDir;
-
-static void SearchOnline(const std::wstring& what) {       // percent-encode (UTF-8) so &, #, + etc. survive
+static void SearchOnline(const std::wstring& what) {       
     char u[1024];
     int n = WideCharToMultiByte(CP_UTF8, 0, what.c_str(), -1, u, sizeof u, nullptr, nullptr);
     std::wstring q = L"https://www.bing.com/search?q=";
@@ -316,7 +270,7 @@ static void SearchOnline(const std::wstring& what) {       // percent-encode (UT
     ShellExecuteW(nullptr, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
 }
 static std::wstring Lower(std::wstring s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
-static bool SameProc(DWORD pid, LONGLONG create) {      // is it still the same process (not exited / PID reused)?
+static bool SameProc(DWORD pid, LONGLONG create) {      
     auto it = g_procs.find(pid);
     return it != g_procs.end() && it->second->create == create;
 }
@@ -328,13 +282,10 @@ static std::wstring QueryPath(DWORD pid) {
     CloseHandle(h);
     return r;
 }
-
-// ------------------------------------------------- background icon/name worker ----
 struct Req { DWORD pid; LONGLONG create; std::wstring path; };
 struct Res { DWORD pid; LONGLONG create; std::wstring name; int icon; };
 static std::mutex g_qm; static std::condition_variable g_qcv; static std::deque<Req> g_q; static bool g_quit = false;
 static std::thread g_worker;
-
 static std::wstring FileDesc(const wchar_t* path) {
     DWORD dummy = 0;
     DWORD sz = GetFileVersionInfoSizeExW(FILE_VER_GET_LOCALISED, path, &dummy);
@@ -375,8 +326,6 @@ static void WorkerMain() {
     }
     CoUninitialize();
 }
-
-// ------------------------------------------------------------- ETW network ----
 static SRWLOCK g_netLock = SRWLOCK_INIT;
 static std::unordered_map<ULONG, ULONGLONG> g_netMap, g_netTmp;
 static TRACEHANDLE g_session = 0, g_trace = INVALID_PROCESSTRACE_HANDLE;
@@ -386,7 +335,6 @@ static const GUID kTcpIp = {0x9a280ac0, 0xc8e0, 0x11d1, {0x84, 0xe2, 0x00, 0xc0,
 static const GUID kUdpIp = {0xbf3a50c5, 0xa9c9, 0x4988, {0xa0, 0x05, 0x2d, 0xf0, 0xb7, 0xc8, 0x0f, 0x80}};
 static const GUID kSession = {0x6d1f3c2a, 0x8b4e, 0x4d57, {0x9c, 0x1a, 0x5e, 0x2f, 0x7a, 0x90, 0xb3, 0x41}};
 static const wchar_t kSessionName[] = L"TaskMgrDarkNet";
-
 struct PropBuf {
     alignas(8) BYTE b[sizeof(EVENT_TRACE_PROPERTIES) + 512];
     EVENT_TRACE_PROPERTIES* p() { return (EVENT_TRACE_PROPERTIES*)b; }
@@ -397,7 +345,7 @@ struct PropBuf {
         t->Wnode.Guid = kSession;
         t->Wnode.ClientContext = 1;
         t->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        t->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | 0x02000000;      // EVENT_TRACE_SYSTEM_LOGGER_MODE
+        t->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | 0x02000000;      
         t->EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
         t->FlushTimer = 1;
         t->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
@@ -405,10 +353,10 @@ struct PropBuf {
 };
 static void WINAPI EtwCb(PEVENT_RECORD r) {
     UCHAR op = r->EventHeader.EventDescriptor.Opcode;
-    if (op != 10 && op != 11 && op != 26 && op != 27) return;       // send/recv v4/v6
+    if (op != 10 && op != 11 && op != 26 && op != 27) return;       
     if (!IsEqualGUID(r->EventHeader.ProviderId, kTcpIp) && !IsEqualGUID(r->EventHeader.ProviderId, kUdpIp)) return;
     if (r->UserDataLength < 8) return;
-    const ULONG* d = (const ULONG*)r->UserData;                      // [0]=pid [1]=size
+    const ULONG* d = (const ULONG*)r->UserData;                      
     AcquireSRWLockExclusive(&g_netLock);
     g_netMap[d[0]] += d[1];
     ReleaseSRWLockExclusive(&g_netLock);
@@ -416,11 +364,11 @@ static void WINAPI EtwCb(PEVENT_RECORD r) {
 static void StartEtw() {
     PropBuf pb; pb.init();
     ULONG st = StartTraceW(&g_session, kSessionName, pb.p());
-    if (st == ERROR_ALREADY_EXISTS) {                  // left over from a run that didn't shut down cleanly
+    if (st == ERROR_ALREADY_EXISTS) {                  
         PropBuf q; q.init(); ControlTraceW(0, kSessionName, q.p(), EVENT_TRACE_CONTROL_STOP);
         pb.init(); st = StartTraceW(&g_session, kSessionName, pb.p());
     }
-    if (st != ERROR_SUCCESS) return;                   // not elevated
+    if (st != ERROR_SUCCESS) return;                   
     EVENT_TRACE_LOGFILEW lf{};
     lf.LoggerName = (LPWSTR)kSessionName;
     lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
@@ -441,14 +389,11 @@ static void StopEtw() {
     if (g_etwThread.joinable()) g_etwThread.join();
     g_session = 0;
 }
-
-// ---------------------------------------------------------- system totals ----
-// ---- history + per-device data for the Performance tab (collected cheaply on every sample) ----
-struct Hist {                      // ring buffer of the last 240 samples
+struct Hist {                      
     enum { N = 240 };
     float v[N]; int head = 0, cnt = 0;
     void push(float x) { v[head] = x; head = (head + 1) % N; if (cnt < N) cnt++; }
-    float at(int back) const { return v[(head - 1 - back + 2 * N) % N]; }   // 0 = newest
+    float at(int back) const { return v[(head - 1 - back + 2 * N) % N]; }   
 };
 struct DiskInfo {
     int num = 0; bool hasPrev = false; DISK_PERFORMANCE prev{};
@@ -467,15 +412,14 @@ static std::vector<DiskInfo> g_disks;
 static std::vector<NetIf> g_nifs;
 static Hist g_hCpu, g_hKernel, g_hMem;
 static double g_kernelPct = 0;
-
-struct SPPI { LARGE_INTEGER Idle, Kernel, User, Dpc, Interrupt; ULONG IntCount; };   // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
+struct SPPI { LARGE_INTEGER Idle, Kernel, User, Dpc, Interrupt; ULONG IntCount; };   
 static std::vector<SPPI> g_coreCur, g_corePrev;
 static std::vector<Hist> g_coreHist;
 static bool g_corePrevValid = false;
 static void SampleCores() {
     if (g_coreCur.empty()) { g_coreCur.resize(g_nCpu); g_corePrev.resize(g_nCpu); g_coreHist.resize(g_nCpu); }
     ULONG ret = 0;
-    if (g_NtQSI(8 /*SystemProcessorPerformanceInformation*/, g_coreCur.data(), (ULONG)(g_coreCur.size() * sizeof(SPPI)), &ret) < 0) return;
+    if (g_NtQSI(8 , g_coreCur.data(), (ULONG)(g_coreCur.size() * sizeof(SPPI)), &ret) < 0) return;
     if (g_corePrevValid) {
         for (size_t i = 0; i < g_coreCur.size(); i++) {
             double dk = (double)(g_coreCur[i].Kernel.QuadPart - g_corePrev[i].Kernel.QuadPart) +
@@ -487,7 +431,6 @@ static void SampleCores() {
     }
     g_corePrev = g_coreCur; g_corePrevValid = true;
 }
-
 static HANDLE g_disk[16]; static int g_nDisk = 0; static LONGLONG g_dq[16], g_di[16];
 static void InitDisks() {
     for (int i = 0; i < 16; i++) {
@@ -557,8 +500,6 @@ static double SampleNetUtil(double dt) {
     return std::min(100.0, best);
 }
 static ULONGLONG FT(const FILETIME& f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
-
-// ----------------------------------------------------------------- sampling ----
 static BOOL CALLBACK EnumWnd(HWND h, LPARAM) {
     if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || h == GetShellWindow()) return TRUE;
     LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -570,7 +511,7 @@ static BOOL CALLBACK EnumWnd(HWND h, LPARAM) {
     auto it = g_procs.find(pid);
     if (it == g_procs.end()) return TRUE;
     Proc* p = it->second.get();
-    if (_wcsicmp(p->image.c_str(), L"ApplicationFrameHost.exe") == 0) {     // UWP: real owner is the CoreWindow's process
+    if (_wcsicmp(p->image.c_str(), L"ApplicationFrameHost.exe") == 0) {     
         HWND core = FindWindowExW(h, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
         if (!core) return TRUE;
         DWORD pid2 = 0; GetWindowThreadProcessId(core, &pid2);
@@ -583,19 +524,14 @@ static BOOL CALLBACK EnumWnd(HWND h, LPARAM) {
     g_wins.push_back({p->pid, h});
     return TRUE;
 }
-
 static void RefreshWindows() { g_wins.clear(); EnumWindows(EnumWnd, 0); }
-
 static double g_cpuTotal = 0, g_memPct = 0, g_diskPct = 0, g_netPct = 0;
 static ULONGLONG g_pI, g_pK, g_pU;
-
-// ---- App history: usage per app, recorded while this program runs and saved between runs ----
 struct AppUse { std::wstring name, path; ULONGLONG cpu = 0, net = 0, metered = 0; int icon = -2; };
-static std::unordered_map<std::wstring, AppUse> g_appUse;       // key = lower-case exe path
+static std::unordered_map<std::wstring, AppUse> g_appUse;       
 static FILETIME g_histSince;
 static bool g_histDirty = false, g_metered = false;
 static DWORD g_mySession = 0;
-
 static std::wstring HistoryFile() {
     wchar_t d[MAX_PATH];
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, d))) return L"";
@@ -664,7 +600,7 @@ static void HistoryAdd(const Proc* p, ULONGLONG cpu, ULONGLONG net) {
     if (g_metered) u.metered += net;
     g_histDirty = true;
 }
-static void UpdateMetered() {       // is the current internet connection marked as metered?
+static void UpdateMetered() {       
     static const GUID clsid = {0xDCB00C01, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
     static const GUID iid = {0xDCB00008, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
     static INetworkCostManager* m = nullptr;
@@ -672,17 +608,15 @@ static void UpdateMetered() {       // is the current internet connection marked
     DWORD cost = 0;
     if (SUCCEEDED(m->GetCost(&cost, nullptr))) g_metered = (cost & (NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE)) != 0;
 }
-
 static void Sample() {
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     double dt = g_prevQpc ? (double)(now.QuadPart - g_prevQpc) / (double)g_qpcFreq : 1.0;
     if (dt < 0.05) dt = 0.05;
     g_prevQpc = now.QuadPart;
     const double wall100 = dt * 1e7;
-
     ULONG ret = 0; NTSTATUS st;
     for (;;) {
-        st = g_NtQSI(5 /*SystemProcessInformation*/, g_buf, (ULONG)g_bufSize, &ret);
+        st = g_NtQSI(5 , g_buf, (ULONG)g_bufSize, &ret);
         if (st == (NTSTATUS)0xC0000004) {
             g_bufSize = (size_t)ret + (256 << 10);
             BYTE* nb = (BYTE*)realloc(g_buf, g_bufSize);
@@ -692,9 +626,7 @@ static void Sample() {
         break;
     }
     if (st < 0) return;
-
     { AcquireSRWLockExclusive(&g_netLock); g_netTmp.swap(g_netMap); ReleaseSRWLockExclusive(&g_netLock); }
-
     BYTE* ptr = g_buf;
     for (;;) {
         SPI* s = (SPI*)ptr;
@@ -757,10 +689,7 @@ static void Sample() {
         if (!it->second->seen) it = g_procs.erase(it);
         else { it->second->seen = false; ++it; }
     }
-
-    if (g_tab == 0 || g_tab == 4 || g_tab == 5) RefreshWindows();   // window info is only needed by the Processes / Details tabs
-
-    // totals ---------------------------------------------------------------
+    if (g_tab == 0 || g_tab == 4 || g_tab == 5) RefreshWindows();   
     FILETIME fi, fk, fu;
     if (GetSystemTimes(&fi, &fk, &fu)) {
         ULONGLONG I = FT(fi), K = FT(fk), U = FT(fu);
@@ -775,34 +704,24 @@ static void Sample() {
     if (GlobalMemoryStatusEx(&ms)) g_memPct = ms.dwMemoryLoad;
     g_diskPct = SampleDisk();
     g_netPct = SampleNetUtil(dt);
-
     g_hCpu.push((float)g_cpuTotal); g_hKernel.push((float)g_kernelPct); g_hMem.push((float)g_memPct);
     SampleCores();
-
     g_hdrPct[0] = g_cpuTotal; g_hdrPct[1] = g_memPct; g_hdrPct[2] = g_diskPct; g_hdrPct[3] = g_netPct;
     for (int i = 0; i < 4; i++) {
         g_hdrT[i] = THdr(g_hdrPct[i]);
         swprintf(g_hdrTxt[i], 16, L"%d%%", (int)(g_hdrPct[i] + 0.5));
     }
 }
-
-// =============================================================================
-//  PERFORMANCE TAB - hardware info + live data
-//  Only gathered while the tab is visible (except the cheap CPU/mem/disk/net
-//  history above), so the Processes tab pays nothing for it.
-// =============================================================================
 static const COLORREF P_CPU  = RGB(36, 146, 208);
 static const COLORREF P_MEM  = RGB(170, 70, 215);
 static const COLORREF P_DISK = RGB(90, 190, 40);
 static const COLORREF P_NET  = RGB(214, 125, 45);
-static const COLORREF P_GPU  = RGB(65, 125, 255);     // GPU / 3D graph line: blue
-
-struct SideItem { int kind, idx; };                   // kind: 0 cpu, 1 memory, 2 disk, 3 network, 4 gpu
+static const COLORREF P_GPU  = RGB(65, 125, 255);     
+struct SideItem { int kind, idx; };                   
 static std::vector<SideItem> g_side;
 static int g_perfKind = 0, g_perfIdx = 0;
 static bool g_perfInit = false, g_cpuLogical = false, g_showKernel = true;
 static unsigned g_perfTicks = 0;
-
 struct CpuInfo {
     std::wstring name; int sockets = 0, cores = 0, logical = 0;
     ULONGLONG l1 = 0, l2 = 0, l3 = 0; bool virt = false; DWORD baseMhz = 0, curMhz = 0;
@@ -814,12 +733,10 @@ static std::wstring g_memSpeed, g_memSlots, g_memForm;
 static ULONGLONG g_installedMem = 0;
 static ULONG g_procCount = 0, g_thrCount = 0, g_hndCount = 0;
 static wchar_t g_uptime[48];
-
 static std::wstring Trim(std::wstring s) {
     size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
     return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1);
 }
-
 static void LoadCpuInfo() {
     HKEY k;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -856,8 +773,7 @@ static void LoadCpuInfo() {
 #endif
     g_cpu.virt = IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != 0;
 }
-
-static void LoadSmbios() {   // memory speed / slots / form factor from the SMBIOS type-17 records
+static void LoadSmbios() {   
     UINT sz = GetSystemFirmwareTable(0x52534D42, 0, nullptr, 0);
     if (sz < 8) return;
     std::vector<BYTE> b(sz);
@@ -891,7 +807,6 @@ static void LoadSmbios() {   // memory speed / slots / form factor from the SMBI
                                      L"DIMM", L"TSOP", L"Row of chips", L"RIMM", L"SODIMM", L"SRIMM", L"FB-DIMM"};
     if (form > 0 && form < sizeof(kForm) / sizeof(kForm[0])) g_memForm = kForm[form];
 }
-
 static BOOL CALLBACK PageFileCb(LPVOID ctx, PENUM_PAGE_FILE_INFORMATION, LPCWSTR name) {
     const wchar_t* c = wcschr(name, L':');
     if (c && c > name) ((std::wstring*)ctx)->push_back((wchar_t)towupper(c[-1]));
@@ -932,7 +847,6 @@ static void LoadDisks() {
         if (d.letters.empty()) swprintf(nm, 96, L"Disk %d", d.num);
         else swprintf(nm, 96, L"Disk %d (%ls)", d.num, d.letters.c_str());
         d.name = nm;
-
         HANDLE h = g_disk[di]; DWORD br = 0;
         alignas(8) BYTE gb[512];
         if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0, gb, sizeof gb, &br, nullptr))
@@ -954,8 +868,6 @@ static void LoadDisks() {
         if (d.model.empty()) d.model = d.name;
     }
 }
-
-// ---- network addresses (refreshed every few seconds while the tab is open) ----
 static void UpdateIps() {
     ULONG sz = 0;
     GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &sz);
@@ -980,8 +892,6 @@ static void UpdateIps() {
         }
     }
 }
-
-// ---- GPU: adapter list from DXGI, utilisation + memory from the "GPU Engine" PDH counters ----
 struct GpuAdapter { std::wstring name, driver, luidKey; ULONGLONG ded = 0, shared = 0; };
 static std::vector<GpuAdapter> g_gpus;
 enum { GE_3D, GE_COPY, GE_DEC, GE_ENC, GE_PROC, GE_N };
@@ -992,7 +902,6 @@ static bool g_gpuTried = false, g_gpuOk = false, g_gSawProc = false;
 static PDH_HQUERY g_gQ = nullptr;
 static PDH_HCOUNTER g_gcEng = nullptr, g_gcDed = nullptr, g_gcShr = nullptr;
 static std::vector<BYTE> g_pdhBuf;
-
 static void LoadGpus() {
     IDXGIFactory1* f = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return;
@@ -1042,21 +951,21 @@ static bool PdhArray(PDH_HCOUNTER c, PDH_FMT_COUNTERVALUE_ITEM_W*& items, DWORD&
 static bool PdhValid(const PDH_FMT_COUNTERVALUE_ITEM_W& it) {
     return it.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || it.FmtValue.CStatus == PDH_CSTATUS_NEW_DATA;
 }
-static bool NameHas(const wchar_t* nm, const std::wstring& needle) {      // needle must be lower-case
+static bool NameHas(const wchar_t* nm, const std::wstring& needle) {      
     if (needle.empty()) return true;
     wchar_t buf[256]; size_t n = wcslen(nm); if (n > 255) n = 255;
     memcpy(buf, nm, n * sizeof(wchar_t)); buf[n] = 0;
     CharLowerBuffW(buf, (DWORD)n);
     return wcsstr(buf, needle.c_str()) != nullptr;
 }
-static int g_gInst = 0;                                                      // engine instances the driver reports
+static int g_gInst = 0;                                                      
 static void GpuSample() {
     if (!g_gpuOk || PdhCollectQueryData(g_gQ) != ERROR_SUCCESS) return;
     const std::wstring want = g_gpus.empty() ? std::wstring() : g_gpus[0].luidKey;
     PDH_FMT_COUNTERVALUE_ITEM_W* it = nullptr; DWORD n = 0;
     if (PdhArray(g_gcEng, it, n)) {
         g_gInst = (int)n;
-        bool filter = false;                       // filter by adapter only if some instance really matches it
+        bool filter = false;                       
         if (!want.empty()) for (DWORD i = 0; i < n && !filter; i++) if (it[i].szName && NameHas(it[i].szName, want)) filter = true;
         struct E { int type; double sum; };
         static std::unordered_map<std::wstring, E> eng;
@@ -1100,7 +1009,6 @@ static void GpuSample() {
     g_gDedUse = memSum(g_gcDed); g_gShrUse = memSum(g_gcShr);
     g_gDed.push((float)g_gDedUse); g_gShr.push((float)g_gShrUse);
 }
-
 static void BuildSide() {
     g_side.clear();
     g_side.push_back({0, 0});
@@ -1113,7 +1021,7 @@ static void BuildSide() {
     if (!found) { g_perfKind = 0; g_perfIdx = 0; }
 }
 static void PerfLive() {
-    struct PPI { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };   // PROCESSOR_POWER_INFORMATION
+    struct PPI { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };   
     std::vector<PPI> ppi(g_nCpu);
     if (CallNtPowerInformation(ProcessorInformation, nullptr, 0, ppi.data(), (ULONG)(ppi.size() * sizeof(PPI))) == 0) {
         ULONGLONG s = 0; for (auto& p : ppi) s += p.CurrentMhz;
@@ -1156,8 +1064,6 @@ static void PerfTick() {
     PerfInvalidate();
 }
 static void PerfShutdown() { if (g_gQ) { PdhCloseQuery(g_gQ); g_gQ = nullptr; } }
-
-// ----------------------------------------------------------- row building ----
 static bool RowLess(const Row& a, const Row& b) {
     int c = 0;
     switch (g_sortCol) {
@@ -1178,18 +1084,15 @@ static Row MakeRow(uint8_t kind, Proc* p) {
     Row r; r.kind = kind; r.p = p; r.cpu = p->cpu; r.mem = p->mem; r.disk = p->disk; r.net = p->net; r.hung = p->hung;
     return r;
 }
-
-// ---- Users tab rows: one expandable row per signed-in user (kind 4) with their processes (kind 3) ----
 struct UserSess { DWORD id; std::wstring name; bool disconnected; };
 static std::vector<UserSess> g_users;
 static std::unordered_set<DWORD> g_userExpanded;
-
 static void BuildUserRows() {
     g_users.clear();
     WTS_SESSION_INFOW* si = nullptr; DWORD n = 0;
     if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &si, &n)) {
         for (DWORD i = 0; i < n; i++) {
-            if (si[i].SessionId == 0) continue;                       // services session
+            if (si[i].SessionId == 0) continue;                       
             LPWSTR name = nullptr; DWORD bytes = 0;
             if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, si[i].SessionId, WTSUserName, &name, &bytes)) {
                 if (name && name[0]) g_users.push_back({si[i].SessionId, name, si[i].State == WTSDisconnected});
@@ -1235,7 +1138,6 @@ static void BuildUserRows() {
         for (auto& k : kids) g_rows.push_back(k);
     }
 }
-
 static void BuildRows() {
     g_rows.clear();
     if (g_tab == 4) { BuildUserRows(); return; }
@@ -1273,12 +1175,11 @@ static void BuildRows() {
     g_expandAllPending = false;
     if (g_simple) std::sort(appRows.begin(), appRows.end(), [](const Row& a, const Row& b) { return _wcsicmp(a.p->name.c_str(), b.p->name.c_str()) < 0; });
     else std::sort(appRows.begin(), appRows.end(), RowLess);
-
     if (g_simple) {
         for (auto& r : appRows) if (r.p->pid != GetCurrentProcessId()) g_rows.push_back(r);
         return;
     }
-    if (!g_groupByType) {                       // one flat list, sorted across apps and processes
+    if (!g_groupByType) {                       
         static std::vector<Row> all;
         all = appRows;
         all.insert(all.end(), bg.begin(), bg.end());
@@ -1296,7 +1197,6 @@ static void BuildRows() {
     }
     std::sort(bg.begin(), bg.end(), RowLess);
     std::sort(win.begin(), win.end(), RowLess);
-
     auto header = [&](int gid, int count) {
         Row h; h.kind = 0; h.group = (uint8_t)gid; h.count = count; h.expandable = true; h.expanded = !g_groupCollapsed[gid];
         g_rows.push_back(h);
@@ -1318,8 +1218,6 @@ static void BuildRows() {
     if (!bg.empty())  { header(1, (int)bg.size());  if (!g_groupCollapsed[1]) for (auto& r : bg)  g_rows.push_back(r); }
     if (!win.empty()) { header(2, (int)win.size()); if (!g_groupCollapsed[2]) for (auto& r : win) g_rows.push_back(r); }
 }
-
-// --------------------------------------------------------------- selection ----
 static struct { bool has = false; int kind = 0, group = 0; DWORD pid = 0; std::wstring key; } g_sel;
 static int g_selIdx = -1;
 static bool g_inRefresh = false;
@@ -1337,7 +1235,6 @@ static bool MatchSel(const Row& r) {
 }
 static RECT BotRect() { RECT c; GetClientRect(g_main, &c); RECT r = {0, c.bottom - g_bottomH, c.right, c.bottom}; return r; }
 static RECT TopRect() { RECT c; GetClientRect(g_main, &c); RECT r = {0, 0, c.right, g_menuH + g_tabH}; return r; }
-
 static void ApplyRows() {
     g_inRefresh = true;
     ListView_SetItemCountEx(g_list, (int)g_rows.size(), LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
@@ -1352,7 +1249,6 @@ static void ApplyRows() {
     }
     g_selIdx = found;
     g_inRefresh = false;
-    // Only repaint what visibly changed. Values are shown rounded, so an idle system repaints almost nothing.
     uint64_t hh = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { hh = (hh ^ v) * 1099511628211ull; };
     mix(g_rows.size());
@@ -1374,15 +1270,13 @@ static void ApplyRows() {
 }
 static void Refresh() {
     Sample();
-    if (g_tab == 0 || g_tab == 4) { BuildRows(); ApplyRows(); }          // hidden tabs cost nothing
+    if (g_tab == 0 || g_tab == 4) { BuildRows(); ApplyRows(); }          
     else if (g_tab == 1) PerfTick();
     else if (g_tab == 5) DetailsTick();
     else if (g_tab == 6) ServicesTick();
     else if (g_tab == 2) HistoryApply();
 }
 static void Rebuild() { BuildRows(); ApplyRows(); }
-
-// ------------------------------------------------------------------- text ----
 static void CellText(const Row& r, int col, wchar_t* b, int n) {
     b[0] = 0;
     if (r.kind == 0) { if (col == 0) swprintf(b, n, L"%ls (%d)", kGroupName[r.group], r.count); return; }
@@ -1403,8 +1297,6 @@ static void CellText(const Row& r, int col, wchar_t* b, int n) {
         case 5: if (r.net < 0.05) lstrcpynW(b, L"0 Mbps", n); else swprintf(b, n, L"%.1f Mbps", r.net); break;
     }
 }
-
-// ------------------------------------------------------ list cell painting ----
 static bool g_curSel = false;
 static int RowLevel(const Row& r) {
     if (r.kind == 0 || r.kind == 4) return 0;
@@ -1427,7 +1319,6 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
         rc.left = 0; rc.right = cr.right;
     }
     if (rc.right <= rc.left || rc.bottom <= rc.top) return;
-
     const Row& r = g_rows[idx];
     COLORREF bg = g_curSel ? C_SEL : C_LIST;
     if (!g_curSel && r.kind != 0 && col >= 2) {
@@ -1438,7 +1329,6 @@ static void DrawCell(NMLVCUSTOMDRAW* cd) {
     Fill(dc, rc, bg);
     COLORREF fg = g_curSel ? RGB(255, 255, 255) : C_TEXT;
     wchar_t buf[160];
-
     if (col == 0) {
         int lvl = RowLevel(r);
         int x = rc.left + S(6) + lvl * S(18);
@@ -1479,8 +1369,6 @@ static LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd) {
     }
     return CDRF_DODEFAULT;
 }
-
-// ---------------------------------------------------------- header painting ----
 static void PaintHeader(HWND h, HDC dc) {
     RECT cr; GetClientRect(h, &cr);
     Fill(dc, cr, C_CHROME);
@@ -1537,8 +1425,6 @@ static LRESULT CALLBACK HeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
     }
     return DefSubclassProc(h, m, w, l);
 }
-
-// ------------------------------------------------------------ GDI lifetime ----
 static HFONT MakeFont(int px, int weight) {
     return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
@@ -1563,7 +1449,7 @@ static void RebuildGdi() {
     ApplyChromeMetrics(); g_hdrH = S(56); g_dhdrH = S(30); g_rowH = S(24); g_iconPx = S(16);
     if (g_list) {
         SendMessageW(g_list, WM_SETFONT, (WPARAM)g_font, TRUE);
-        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);      // controls row height only
+        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);      
         HIMAGELIST old = ListView_SetImageList(g_list, il, LVSIL_SMALL);
         if (old) ImageList_Destroy(old);
     }
@@ -1592,30 +1478,26 @@ static void RebuildGdi() {
         if (old) ImageList_Destroy(old);
     }
 }
-
-// -------------------------------------------------------------- dark mode ----
 static void InitDarkMode() {
     HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!ux) return;
     typedef int(WINAPI * FnMode)(int);
     typedef void(WINAPI * FnFlush)();
-    FnMode setMode = (FnMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));   // SetPreferredAppMode / AllowDarkModeForApp
-    FnFlush flush = (FnFlush)GetProcAddress(ux, MAKEINTRESOURCEA(136));   // FlushMenuThemes
-    if (setMode) setMode(2 /*ForceDark*/);
+    FnMode setMode = (FnMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));   
+    FnFlush flush = (FnFlush)GetProcAddress(ux, MAKEINTRESOURCEA(136));   
+    if (setMode) setMode(2 );
     if (flush) flush();
 }
 static void DarkWindow(HWND h) {
     BOOL dark = TRUE;
     if (FAILED(DwmSetWindowAttribute(h, 20, &dark, sizeof dark))) DwmSetWindowAttribute(h, 19, &dark, sizeof dark);
-    COLORREF cap = C_CHROME, txt = RGB(235, 235, 235);       // Windows 11 caption colours (ignored on Win10)
+    COLORREF cap = C_CHROME, txt = RGB(235, 235, 235);       
     DwmSetWindowAttribute(h, 35, &cap, sizeof cap);
     DwmSetWindowAttribute(h, 36, &txt, sizeof txt);
     typedef BOOL(WINAPI * FnAllow)(HWND, BOOL);
     static FnAllow allow = (FnAllow)GetProcAddress(GetModuleHandleW(L"uxtheme.dll"), MAKEINTRESOURCEA(133));
     if (allow) allow(h, TRUE);
 }
-
-// ------------------------------------------------------------- layout / UI ----
 static void ComputeChrome() {
     HDC dc = GetDC(g_main);
     HGDIOBJ o = SelectObject(dc, g_font);
@@ -1646,12 +1528,12 @@ static void Layout() {
         MoveWindow(g_slist, 0, top, c.right, h, TRUE);
         SendMessageW(g_slist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, h));
     }
-    if (g_blist) {                       // leaves a strip above for the BIOS time
+    if (g_blist) {                       
         int bh = std::max(0, h - S(26));
         MoveWindow(g_blist, 0, top + S(26), c.right, bh, TRUE);
         SendMessageW(g_blist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, bh));
     }
-    if (g_alist) {                       // two text lines above
+    if (g_alist) {                       
         int ah = std::max(0, h - S(46));
         MoveWindow(g_alist, 0, top + S(46), c.right, ah, TRUE);
         SendMessageW(g_alist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, ah));
@@ -1670,7 +1552,7 @@ static void SetTab(int t) {
     ShowWindow(g_blist, t == 3 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_alist, t == 2 ? SW_SHOW : SW_HIDE);
     if (t == 0) g_groupByType = g_groupPref && g_sortCol == 0;
-    if (t == 0 || t == 4) {          // Processes and Users share one list
+    if (t == 0 || t == 4) {          
         g_inRefresh = true; ListView_SetItemState(g_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED); g_inRefresh = false;
         g_sel.has = false; g_selIdx = -1;
         RefreshWindows();
@@ -1685,9 +1567,9 @@ static void SetTab(int t) {
     else if (t == 2) { HistoryEnter(); SetFocus(g_alist); }
     InvalidateRect(g_main, nullptr, FALSE);
 }
-static int g_prevTab = 0;                                    // tab to return to from the small view
+static int g_prevTab = 0;                                    
 static RECT g_fullRc = {0, 0, 0, 0}, g_smallRc = {0, 0, 0, 0};
-static void MoveFit(int x, int y, int w, int h) {             // move/resize, keeping the window on its monitor
+static void MoveFit(int x, int y, int w, int h) {             
     MONITORINFO mi{sizeof mi};
     if (GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi)) {
         const RECT& wa = mi.rcWork;
@@ -1703,9 +1585,10 @@ static void SetSimple(bool s) {
     LONG_PTR st = GetWindowLongPtrW(g_list, GWL_STYLE);
     if (s) {
         g_prevTab = g_tab;
-        if (g_tab != 0) SetTab(0);                            // the small view is the apps list, whichever tab we came from
+        if (g_tab != 0) SetTab(0);                            
         g_fullRc = cur;
         g_simple = true;
+        g_hotMenu = g_hotTab = -1;
         for (int i = 0; i < 6; i++) g_colW[i] = ListView_GetColumnWidth(g_list, i);
         for (int i = 1; i < 6; i++) ListView_SetColumnWidth(g_list, i, 0);
         SetWindowLongPtrW(g_list, GWL_STYLE, st | LVS_NOCOLUMNHEADER);
@@ -1732,7 +1615,7 @@ static void SetSimple(bool s) {
     InvalidateRect(g_main, nullptr, FALSE);
     InvalidateRect(g_list, nullptr, FALSE);
 }
-static void SwitchToApp() {                                   // bring the selected app's window to the front
+static void SwitchToApp() {                                   
     if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || g_rows[g_selIdx].kind != 1) return;
     const std::wstring key = g_rows[g_selIdx].p->key;
     for (auto& w : g_wins) {
@@ -1743,26 +1626,18 @@ static void SwitchToApp() {                                   // bring the selec
         return;
     }
 }
-// =============================================================================
-//  DETAILS TAB - flat process list (like the Windows 10 Details tab)
-// =============================================================================
 static void DoCommand(int id);
-
 enum { DC_NAME, DC_PID, DC_STATUS, DC_USER, DC_CPU, DC_CPUTIME, DC_MEM, DC_THREADS, DC_PRIO, DC_ARCH, DC_DESC, DC_N };
 static const wchar_t* kDCols[DC_N] = {L"Name", L"PID", L"Status", L"User name", L"CPU", L"CPU time",
                                       L"Memory (private working set)", L"Threads", L"Base priority", L"Architecture", L"Description"};
 static const int kDColW[DC_N] = {190, 64, 100, 130, 60, 90, 200, 70, 100, 100, 320};
 static bool DRight(int c) { return c == DC_PID || c == DC_CPU || c == DC_CPUTIME || c == DC_MEM || c == DC_THREADS; }
-
 static std::vector<Proc*> g_drows;
 static Proc g_idleProc;
 static int g_dSortCol = DC_NAME; static bool g_dSortAsc = true;
 static int g_dSelIdx = -1; static bool g_dHasSel = false, g_dInRefresh = false, g_dCurSel = false;
 static DWORD g_dSelPid = 0; static LONGLONG g_dSelCreate = 0;
-
 static Proc* DSel() { return (g_dSelIdx >= 0 && g_dSelIdx < (int)g_drows.size()) ? g_drows[g_dSelIdx] : nullptr; }
-
-// ---- user name + architecture (looked up once per process, only when the tab is used) ----
 static int NativeArch() {
     static int a = -1;
     if (a < 0) {
@@ -1802,8 +1677,6 @@ static void ResolveUser(Proc* p) {
     }
     CloseHandle(h);
 }
-
-// ---- rows ----
 static bool DLess(const Proc* a, const Proc* b) {
     auto cmp = [](double x, double y) { return x < y ? -1 : x > y ? 1 : 0; };
     int c = 0;
@@ -1831,7 +1704,7 @@ static void DetailsBuild() {
         g_idleProc.userTried = true; g_idleProc.basePrio = 0; g_idleProc.arch = NativeArch();
     }
     g_idleProc.cpu = std::max(0.0, 100.0 - g_cpuTotal);
-    g_idleProc.cpuPrev = g_pI;                               // total idle time across all CPUs
+    g_idleProc.cpuPrev = g_pI;                               
     g_idleProc.threads = (ULONG)g_nCpu;
     g_drows.clear();
     g_drows.push_back(&g_idleProc);
@@ -1871,8 +1744,6 @@ static void DetailsApply() {
 }
 static void DetailsTick() { DetailsBuild(); DetailsApply(); }
 static void DetailsEnter() { DetailsTick(); InvalidateRect(g_dlist, nullptr, FALSE); }
-
-// ---- text ----
 static void FmtThousands(ULONGLONG v, wchar_t* o, int n, const wchar_t* suffix) {
     wchar_t t[32]; swprintf(t, 32, L"%llu", v);
     wchar_t r[48]; int len = (int)wcslen(t), k = 0;
@@ -1913,8 +1784,6 @@ static void DCellText(const Proc* p, int col, wchar_t* b, int n) {
         case DC_DESC: lstrcpynW(b, p->desc.c_str(), n); break;
     }
 }
-
-// ---- painting ----
 static void DrawDCell(NMLVCUSTOMDRAW* cd) {
     HDC dc = cd->nmcd.hdc;
     int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
@@ -2011,7 +1880,7 @@ static void ApplyDetailsColumns() {
 static void CreateDetailsList(HWND parent) {
     g_dlist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
                               LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);          // hidden until the tab is opened
+                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);          
     DarkWindow(g_dlist);
     SetWindowTheme(g_dlist, L"DarkMode_Explorer", nullptr);
     ListView_SetExtendedListViewStyle(g_dlist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -2028,8 +1897,6 @@ static void CreateDetailsList(HWND parent) {
     g_dHdrCfg = {kDCols, DC_N, DRight, &g_dSortCol, &g_dSortAsc, -1};
     SetWindowSubclass(g_dhdr, PlainHeaderProc, 2, (DWORD_PTR)&g_dHdrCfg);
 }
-
-// ---- actions ----
 static void DOpenLocation() {
     Proc* p = DSel();
     if (!p || p->path.empty()) return;
@@ -2076,7 +1943,7 @@ static void DEndTree() {
                     L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     if (!SameProc(pid, created)) return;
     std::vector<Proc*> order; order.push_back(g_procs[pid].get());
-    for (size_t i = 0; i < order.size(); i++) {                 // children = processes whose parent is this one and that started later
+    for (size_t i = 0; i < order.size(); i++) {                 
         Proc* cur = order[i];
         for (auto& kv : g_procs) {
             Proc* q = kv.second.get();
@@ -2084,7 +1951,7 @@ static void DEndTree() {
         }
     }
     bool failed = false;
-    for (size_t i = order.size(); i-- > 0;) if (!DKill(order[i]->pid)) failed = true;     // children first
+    for (size_t i = order.size(); i-- > 0;) if (!DKill(order[i]->pid)) failed = true;     
     if (failed) MessageBoxW(g_main, L"Some processes could not be terminated.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
 }
 static const DWORD kPrioClass[6] = {REALTIME_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS,
@@ -2162,8 +2029,6 @@ static void DShowContext(POINT screen) {
     DestroyMenu(m);
     if (cmd) DoCommand(cmd);
 }
-
-// ---- notifications from the Details list ----
 static LRESULT OnNotifyDetails(NMHDR* nm) {
     switch (nm->code) {
         case NM_CUSTOMDRAW: return DetailsCustomDraw((NMLVCUSTOMDRAW*)nm);
@@ -2212,19 +2077,14 @@ static LRESULT OnNotifyDetails(NMHDR* nm) {
     }
     return 0;
 }
-
 static bool EndEnabled() {
     if (g_tab == 5) { Proc* p = DSel(); return p && p->pid != 0; }
     return g_selIdx >= 0 && g_selIdx < (int)g_rows.size() && g_rows[g_selIdx].kind != 0;
 }
-// =============================================================================
-//  SERVICES TAB
-// =============================================================================
 enum { SV_NAME, SV_PID, SV_DESC, SV_STATUS, SV_GROUP, SV_N };
 static const wchar_t* kSCols[SV_N] = {L"Name", L"PID", L"Description", L"Status", L"Group"};
 static const int kSColW[SV_N] = {240, 70, 380, 110, 200};
 static bool SRight(int c) { return c == SV_PID; }
-
 struct Svc { std::wstring name, display, group; DWORD pid = 0, state = 0, controls = 0; };
 static std::vector<Svc> g_svcs;
 static int g_sSortCol = SV_NAME; static bool g_sSortAsc = true;
@@ -2232,12 +2092,9 @@ static int g_sSelIdx = -1; static bool g_sHasSel = false, g_sInRefresh = false, 
 static std::wstring g_sSelName;
 static SC_HANDLE g_scm = nullptr;
 static std::unordered_map<std::wstring, std::wstring> g_svcGroupCache;
-static DWORD g_svcTypeMask = SERVICE_WIN32 | 0x40 | 0x80;      // + per-user services (Windows 10)
+static DWORD g_svcTypeMask = SERVICE_WIN32 | 0x40 | 0x80;      
 static const UINT WM_SVCERR = WM_APP + 3;
-
 static Svc* SSel() { return (g_sSelIdx >= 0 && g_sSelIdx < (int)g_svcs.size()) ? &g_svcs[g_sSelIdx] : nullptr; }
-
-// The "Group" column is the svchost group from the service's ImagePath ("... -k netsvcs").
 static std::wstring ServiceGroup(const std::wstring& name) {
     auto it = g_svcGroupCache.find(name);
     if (it != g_svcGroupCache.end()) return it->second;
@@ -2259,7 +2116,7 @@ static std::wstring ServiceGroup(const std::wstring& name) {
             RegCloseKey(k);
             break;
         }
-        size_t us = base.rfind(L'_');                        // per-user service instances: Name_1a2b3c
+        size_t us = base.rfind(L'_');                        
         if (us == std::wstring::npos) break;
         base = base.substr(0, us);
     }
@@ -2313,7 +2170,7 @@ static void ServicesSample() {
     g_svcs.clear(); g_svcs.reserve(count);
     for (DWORD i = 0; i < count; i++) {
         DWORD type = e[i].ServiceStatusProcess.dwServiceType;
-        if ((type & 0x40) && !(type & 0x80)) continue;                 // per-user service templates aren't shown
+        if ((type & 0x40) && !(type & 0x80)) continue;                 
         Svc s;
         s.name = e[i].lpServiceName; s.display = e[i].lpDisplayName ? e[i].lpDisplayName : L"";
         s.state = e[i].ServiceStatusProcess.dwCurrentState; s.pid = e[i].ServiceStatusProcess.dwProcessId;
@@ -2347,7 +2204,6 @@ static void ServicesApply() {
 }
 static void ServicesTick() { ServicesSample(); ServicesApply(); }
 static void ServicesEnter() { ServicesTick(); InvalidateRect(g_slist, nullptr, FALSE); }
-
 static void SCellText(const Svc& s, int col, wchar_t* b, int n) {
     b[0] = 0;
     switch (col) {
@@ -2419,10 +2275,8 @@ static void CreateServicesList(HWND parent) {
     g_sHdrCfg = {kSCols, SV_N, SRight, &g_sSortCol, &g_sSortAsc, -1};
     SetWindowSubclass(g_shdr, PlainHeaderProc, 3, (DWORD_PTR)&g_sHdrCfg);
 }
-
-// ---- actions ----
-struct SvcOp { std::wstring name; int op; };       // 0 start, 1 stop, 2 restart
-static void SvcOpThread(SvcOp o) {                 // runs off the UI thread: starting a slow service can take many seconds
+struct SvcOp { std::wstring name; int op; };       
+static void SvcOpThread(SvcOp o) {                 
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     SC_HANDLE sv = scm ? OpenServiceW(scm, o.name.c_str(), SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS) : nullptr;
     DWORD code = 0;
@@ -2432,7 +2286,7 @@ static void SvcOpThread(SvcOp o) {                 // runs off the UI thread: st
             SERVICE_STATUS st;
             if (!ControlService(sv, SERVICE_CONTROL_STOP, &st)) code = GetLastError();
             if (!code && o.op == 2) {
-                for (int i = 0; i < 300; i++) {            // wait up to 30 s for it to stop
+                for (int i = 0; i < 300 && !g_quit; i++) {            
                     SERVICE_STATUS_PROCESS ssp; DWORD n = 0;
                     if (!QueryServiceStatusEx(sv, SC_STATUS_PROCESS_INFO, (BYTE*)&ssp, sizeof ssp, &n)) break;
                     if (ssp.dwCurrentState == SERVICE_STOPPED) break;
@@ -2462,7 +2316,7 @@ static void SvcGoToDetails() {
     SetTab(5);
     if (g_dSelIdx >= 0) ListView_EnsureVisible(g_dlist, g_dSelIdx, FALSE);
 }
-static void SvcFromDetails() {          // Details tab -> first service hosted by the selected process
+static void SvcFromDetails() {          
     Proc* p = DSel();
     if (!p || !p->pid) return;
     DWORD pid = p->pid;
@@ -2548,26 +2402,16 @@ static LRESULT OnNotifyServices(NMHDR* nm) {
     }
     return 0;
 }
-
-// =============================================================================
-//  STARTUP TAB
-//  Sources: HKCU/HKLM "Run" keys and the two Startup folders. Enable/disable writes the
-//  same "StartupApproved" flag the built-in Task Manager uses, so both stay in sync.
-// =============================================================================
 enum { ST_NAME, ST_PUB, ST_STATUS, ST_IMPACT, ST_N };
 static const wchar_t* kBCols[ST_N] = {L"Name", L"Publisher", L"Status", L"Startup impact"};
 static const int kBColW[ST_N] = {300, 260, 100, 140};
 static bool BRight(int) { return false; }
-
-// src: 0 = HKCU Run, 1 = HKLM Run, 2 = HKLM Run (32-bit), 3 = user Startup folder, 4 = common Startup folder
 struct Startup { std::wstring name, publisher, path, value; int src = 0, icon = -1, impact = 0; bool enabled = true; };
 static std::vector<Startup> g_start;
 static int g_bSortCol = ST_NAME; static bool g_bSortAsc = true;
 static int g_bSelIdx = -1; static bool g_bInRefresh = false, g_bCurSel = false;
 static DWORD g_biosMs = 0;
-
 static Startup* BSel() { return (g_bSelIdx >= 0 && g_bSelIdx < (int)g_start.size()) ? &g_start[g_bSelIdx] : nullptr; }
-
 static std::wstring ExpandEnv(const std::wstring& s) {
     wchar_t b[2048];
     DWORD n = ExpandEnvironmentStringsW(s.c_str(), b, 2048);
@@ -2601,8 +2445,6 @@ static std::wstring VerString(const std::wstring& path, const wchar_t* key) {
     if (VerQueryValueW(buf.data(), sub, (LPVOID*)&v, &vl) && vl > 1) return Trim(v);
     return L"";
 }
-
-// ---- enabled / disabled flag ----
 static HKEY ApprovedRoot(int src) { return (src == 0 || src == 3) ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE; }
 static std::wstring ApprovedKey(int src) {
     return std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\") +
@@ -2628,8 +2470,6 @@ static bool StartupSetEnabled(int src, const std::wstring& value, bool enable) {
     RegCloseKey(k);
     return ok;
 }
-
-// ---- startup impact: read from Windows' own boot diagnostics log (needs admin rights) ----
 static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
     std::wstring sid;
     HANDLE tok = nullptr;
@@ -2643,7 +2483,7 @@ static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
     }
     if (sid.empty()) return;
     std::wstring dir, newest; FILETIME best = {0, 0};
-    for (const wchar_t* sys : {L"sysnative", L"system32"}) {         // sysnative: 32-bit build on 64-bit Windows
+    for (const wchar_t* sys : {L"sysnative", L"system32"}) {         
         std::wstring d = g_sysDir + sys + L"\\wdi\\LogFiles\\StartupInfo\\";
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((d + sid + L"_StartupInfo*.xml").c_str(), &fd);
@@ -2652,7 +2492,7 @@ static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
             if (CompareFileTime(&fd.ftLastWriteTime, &best) > 0) { best = fd.ftLastWriteTime; newest = fd.cFileName; dir = d; }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
-        break;
+        if (!newest.empty()) break;
     }
     if (newest.empty()) return;
     HANDLE f = CreateFileW((dir + newest).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -2679,14 +2519,12 @@ static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
     for (size_t p = x.find(open); p != std::wstring::npos; p = x.find(open, p + 1)) {
         size_t a = p + open.size(), q = x.find(L'"', a), end = x.find(L"</Process>", a);
         if (q == std::wstring::npos) break;
-        unsigned long long disk = value(L"<DiskUsage", a, end), cpu = value(L"<CpuUsage", a, end);   // bytes, microseconds
+        unsigned long long disk = value(L"<DiskUsage", a, end), cpu = value(L"<CpuUsage", a, end);   
         int impact = (cpu > 1000000 || disk > 3 * 1048576) ? 4 : (cpu >= 300000 || disk >= 300 * 1024) ? 3 : 2;
         int& slot = m[Lower(x.substr(a, q - a))];
         slot = std::max(slot, impact);
     }
 }
-
-// ---- collecting entries ----
 static void AddStartup(int src, const std::wstring& value, const std::wstring& path, const std::wstring& fallbackName) {
     Startup s;
     s.src = src; s.value = value; s.path = path;
@@ -2745,7 +2583,6 @@ static void EnumStartupFolder(int src, int csidl) {
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
-
 static const wchar_t* ImpactText(const Startup& s) {
     if (!s.enabled) return L"None";
     return s.impact == 4 ? L"High" : s.impact == 3 ? L"Medium" : s.impact == 2 ? L"Low" : L"Not measured";
@@ -2762,7 +2599,6 @@ static bool BLess(const Startup& a, const Startup& b) {
     if (c) return c < 0;
     return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
 }
-// sort and redraw, keeping the selected entry selected
 static void StartupApply(int src, const std::wstring& value) {
     std::sort(g_start.begin(), g_start.end(), BLess);
     g_bInRefresh = true;
@@ -2777,14 +2613,13 @@ static void StartupApply(int src, const std::wstring& value) {
     if (g_bhdr) InvalidateRect(g_bhdr, nullptr, FALSE);
     InvalidateRect(g_main, nullptr, FALSE);
 }
-// (re)read everything: only when the tab is opened or refreshed, so it costs nothing otherwise
 static void StartupEnter() {
     int src = -1; std::wstring value;
     if (Startup* s = BSel()) { src = s->src; value = s->value; }
     g_start.clear();
     EnumRunKey(0, HKEY_CURRENT_USER, KEY_WOW64_64KEY);
     EnumRunKey(1, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
-    if (NativeArch() != 1) EnumRunKey(2, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);   // 64-bit Windows only
+    if (NativeArch() != 1) EnumRunKey(2, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);   
     EnumStartupFolder(3, CSIDL_STARTUP);
     EnumStartupFolder(4, CSIDL_COMMON_STARTUP);
     std::unordered_map<std::wstring, int> impact;
@@ -2795,7 +2630,6 @@ static void StartupEnter() {
                             RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS ? v : 0;
     StartupApply(src, value);
 }
-
 static void BCellText(const Startup& s, int col, wchar_t* b, int n) {
     b[0] = 0;
     switch (col) {
@@ -2864,8 +2698,6 @@ static void CreateStartupList(HWND parent) {
     g_bHdrCfg = {kBCols, ST_N, BRight, &g_bSortCol, &g_bSortAsc, -1};
     SetWindowSubclass(g_bhdr, PlainHeaderProc, 4, (DWORD_PTR)&g_bHdrCfg);
 }
-
-// ---- actions ----
 static void StartupToggle() {
     Startup* s = BSel();
     if (!s) return;
@@ -2947,22 +2779,15 @@ static LRESULT OnNotifyStartup(NMHDR* nm) {
     }
     return 0;
 }
-
-// =============================================================================
-//  APP HISTORY TAB
-// =============================================================================
 enum { AH_NAME, AH_CPU, AH_NET, AH_METERED, AH_N };
 static const wchar_t* kACols[AH_N] = {L"Name", L"CPU time", L"Network", L"Metered network"};
 static const int kAColW[AH_N] = {340, 130, 130, 170};
 static bool ARight(int c) { return c != AH_NAME; }
-
-static std::vector<std::pair<std::wstring, AppUse*>> g_arows;      // key + entry
+static std::vector<std::pair<std::wstring, AppUse*>> g_arows;      
 static int g_aSortCol = AH_CPU; static bool g_aSortAsc = false;
 static int g_aSelIdx = -1; static bool g_aInRefresh = false, g_aCurSel = false;
 static std::wstring g_aSelKey;
-
 static AppUse* ASel() { return (g_aSelIdx >= 0 && g_aSelIdx < (int)g_arows.size()) ? g_arows[g_aSelIdx].second : nullptr; }
-
 static void HistoryApply() {
     g_arows.clear();
     for (auto& kv : g_appUse) g_arows.push_back({kv.first, &kv.second});
@@ -2995,7 +2820,6 @@ static void HistoryApply() {
     if (g_ahdr) InvalidateRect(g_ahdr, nullptr, FALSE);
 }
 static void HistoryEnter() { HistoryApply(); InvalidateRect(g_main, nullptr, FALSE); }
-
 static void ACellText(const AppUse& u, int col, wchar_t* b, int n) {
     b[0] = 0;
     switch (col) {
@@ -3024,7 +2848,7 @@ static void DrawACell(NMLVCUSTOMDRAW* cd) {
     RECT tr = rc;
     if (ARight(col)) { tr.right -= S(10); Txt(dc, buf, tr, DT_VCENTER | DT_RIGHT, fg, g_font); return; }
     tr.left += S(8);
-    if (u.icon == -2) {                                  // looked up once, when first drawn
+    if (u.icon == -2) {                                  
         SHFILEINFOW sfi{};
         u.icon = (!u.path.empty() && SHGetFileInfoW(u.path.c_str(), 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) ? sfi.iIcon : -1;
     }
@@ -3154,7 +2978,6 @@ static LRESULT OnNotifyHistory(NMHDR* nm) {
     }
     return 0;
 }
-
 static RECT BtnRect(int which) {
     RECT c; GetClientRect(g_main, &c);
     int h = S(28), y = c.bottom - g_bottomH + (g_bottomH - h) / 2;
@@ -3180,33 +3003,26 @@ static void DrawButton(HDC dc, RECT r, const wchar_t* text, bool enabled, bool h
         Txt(dc, text, tr, DT_VCENTER | DT_LEFT, fg, g_font);
     } else Txt(dc, text, tr, DT_VCENTER | DT_CENTER, fg, g_font);
 }
-// =============================================================================
-//  PERFORMANCE TAB - drawing
-// =============================================================================
 static void DoCommand(int id);
-
 static COLORREF Blend(COLORREF a, COLORREF b, float t) {
     return RGB((int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t),
                (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t),
                (int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t));
 }
 static const COLORREF G_BG = RGB(20, 20, 20), G_GRID = RGB(40, 40, 40);
-
 struct Series { const Hist* h; COLORREF line, fill; bool dashed, doFill; };
-
-static int VisSamples() { return std::max(10, 60000 / (int)g_interval); }      // 60 seconds of samples
+static int VisSamples() { return std::max(10, 60000 / (int)g_interval); }      
 static float HistMax(const Hist& h) {
     float m = 0; int n = std::min(h.cnt, VisSamples());
     for (int i = 0; i < n; i++) m = std::max(m, h.at(i));
     return m;
 }
-static float NiceMax(float v, float minv) {            // 1/2/5 x 10^n ceiling, like the real graphs' auto-scale
+static float NiceMax(float v, float minv) {            
     if (v < minv) v = minv;
     float p = std::pow(10.f, std::floor(std::log10(v)));
     float m = v / p;
     return (m <= 1.f ? 1.f : m <= 2.f ? 2.f : m <= 5.f ? 5.f : 10.f) * p;
 }
-
 static void DrawGraph(HDC dc, const RECT& r, const Series* ser, int ns, float vmax, COLORREF frame, bool grid) {
     Fill(dc, r, G_BG);
     int w = r.right - r.left, h = r.bottom - r.top;
@@ -3252,8 +3068,6 @@ static void DrawGraph(HDC dc, const RECT& r, const Series* ser, int ns, float vm
     RestoreDC(dc, saved);
     Frame(dc, r, frame);
 }
-
-// ---- number formatting ----
 static void FmtBytes(double b, wchar_t* o, int n) {
     if (b >= 1073741824.0) swprintf(o, n, L"%.1f GB", b / 1073741824.0);
     else if (b >= 1048576.0) swprintf(o, n, L"%.0f MB", b / 1048576.0);
@@ -3268,8 +3082,6 @@ static void FmtByteRate(double bps, wchar_t* o, int n) {
     if (bps >= 1048576.0) swprintf(o, n, L"%.1f MB/s", bps / 1048576.0);
     else swprintf(o, n, L"%.0f KB/s", bps / 1024.0);
 }
-
-// ---- layout helpers ----
 struct Pane { int x, xr, y, bottom; };
 static void PTitle(HDC dc, const Pane& p, int& y, const wchar_t* title, const wchar_t* right) {
     RECT t = {p.x, y, p.x + S(220), y + S(34)};
@@ -3304,8 +3116,6 @@ static void PRow(HDC dc, int x, int xr, int y, const wchar_t* label, const wchar
     Txt(dc, val, b, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_TEXT, g_font);
 }
 static int ListX(const Pane& p) { return std::max(p.x + S(390), p.xr - S(280)); }
-
-// ---- panels ----
 static void PaintCpu(HDC dc, const Pane& p) {
     int y = p.y; wchar_t b[96];
     PTitle(dc, p, y, L"CPU", g_cpu.name.c_str());
@@ -3347,7 +3157,6 @@ static void PaintCpu(HDC dc, const Pane& p) {
     FmtBytes((double)g_cpu.l2, b, 96); PRow(dc, x2, p.xr, ry, L"L2 cache:", g_cpu.l2 ? b : L"N/A"); ry += S(21);
     FmtBytes((double)g_cpu.l3, b, 96); PRow(dc, x2, p.xr, ry, L"L3 cache:", g_cpu.l3 ? b : L"N/A");
 }
-
 static void PaintMem(HDC dc, const Pane& p) {
     int y = p.y; wchar_t b[96], b2[96];
     swprintf(b, 96, L"%.1f GB", (double)g_ml.total / 1073741824.0);
@@ -3381,7 +3190,6 @@ static void PaintMem(HDC dc, const Pane& p) {
     PRow(dc, x2, p.xr, ry, L"Form factor:", g_memForm.empty() ? L"N/A" : g_memForm.c_str()); ry += S(21);
     FmtBytes((double)g_ml.reserved, b, 96); PRow(dc, x2, p.xr, ry, L"Hardware reserved:", b);
 }
-
 static void PaintDisk(HDC dc, const Pane& p, DiskInfo& d) {
     int y = p.y; wchar_t b[96];
     PTitle(dc, p, y, d.name.c_str(), d.model.c_str());
@@ -3409,7 +3217,6 @@ static void PaintDisk(HDC dc, const Pane& p, DiskInfo& d) {
     PRow(dc, x2, p.xr, ry, L"Page file:", d.pagefile ? L"Yes" : L"No"); ry += S(21);
     PRow(dc, x2, p.xr, ry, L"Type:", d.type.c_str());
 }
-
 static void PaintNet(HDC dc, const Pane& p, NetIf& n) {
     int y = p.y; wchar_t b[96];
     PTitle(dc, p, y, n.alias.c_str(), n.desc.c_str());
@@ -3431,7 +3238,6 @@ static void PaintNet(HDC dc, const Pane& p, NetIf& n) {
     PRow(dc, x2, p.xr, ry, L"IPv6 address:", n.ipv6.empty() ? L"Not available" : n.ipv6.c_str()); ry += S(21);
     FmtBitRate((double)n.speed, b, 96); PRow(dc, x2, p.xr, ry, L"Link speed:", n.speed ? b : L"Unknown");
 }
-
 static void PaintGpu(HDC dc, const Pane& p) {
     int y = p.y; wchar_t b[96];
     const GpuAdapter& ga = g_gpus[0];
@@ -3455,7 +3261,7 @@ static void PaintGpu(HDC dc, const Pane& p) {
         swprintf(b, 96, L"%d%%", (int)(g_gNow[slot[i]] + 0.5));
         Txt(dc, b, lab, DT_RIGHT | DT_VCENTER, C_DIM, g_font);
         RECT gr = {x, ly + S(20), x + colw, ly + S(20) + eh};
-        Series s = {&g_gEng[slot[i]], P_GPU, Blend(G_BG, P_GPU, 0.30f), false, true};   // blue 3D / engine lines
+        Series s = {&g_gEng[slot[i]], P_GPU, Blend(G_BG, P_GPU, 0.30f), false, true};   
         DrawGraph(dc, gr, &s, 1, 100.f, P_GPU, true);
     }
     y += 2 * (eh + S(24)) + S(2);
@@ -3488,8 +3294,6 @@ static void PaintGpu(HDC dc, const Pane& p) {
                       L"Windows needs a WDDM 2.0 or newer driver for that.", -1, &r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
     }
 }
-
-// ---- sidebar ----
 static int SideW() {
     if (!g_summary) return S(240);
     RECT c; GetClientRect(g_main, &c); return c.right;
@@ -3554,7 +3358,7 @@ static void PaintPerf(HDC dc, const RECT& c) {
         RECT t3 = {S(98), ir.top + S(44), sw - S(6), ir.top + S(62)};
         Txt(dc, v.s2, t3, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_DIM, g_font);
     }
-    if (g_summary) return;                          // summary view = the sidebar only
+    if (g_summary) return;                          
     Pane p = {sw + S(20), c.right - S(20), c.top + S(10), c.bottom - S(8)};
     switch (g_perfKind) {
         case 0: PaintCpu(dc, p); break;
@@ -3610,7 +3414,6 @@ static void PerfContext(POINT pt) {
     DestroyMenu(m);
     if (cmd) DoCommand(cmd);
 }
-
 static void PaintMain(HDC dc, const RECT& paint) {
     RECT c; GetClientRect(g_main, &c);
     RECT tmp, top = TopRect(), bot = BotRect();
@@ -3681,8 +3484,6 @@ static void PaintMain(HDC dc, const RECT& paint) {
         }
     }
 }
-
-// --------------------------------------------------------------- commands ----
 static void ToggleRow(int idx) {
     if (idx < 0 || idx >= (int)g_rows.size()) return;
     const Row& r = g_rows[idx];
@@ -3732,7 +3533,7 @@ static void EndSelectedTask() {
         }
         if (posted) return;
     }
-    std::vector<std::pair<DWORD, LONGLONG>> ids;                 // copy now: rows can change while the dialog is open
+    std::vector<std::pair<DWORD, LONGLONG>> ids;                 
     for (Proc* t : targets) ids.push_back({t->pid, t->create});
     if (r.p->isWin && r.kind != 1) {
         if (MessageBoxW(g_main, L"Ending a Windows process can make the system unstable or shut it down immediately, "
@@ -3868,8 +3669,6 @@ static void ShowContextMenu(POINT screen) {
     DestroyMenu(m);
     if (cmd) DoCommand(cmd);
 }
-
-// -------------------------------------------------------------- notifications ----
 static LRESULT OnNotify(NMHDR* nm) {
     if (nm->hwndFrom != g_list) return 0;
     switch (nm->code) {
@@ -3940,8 +3739,6 @@ static LRESULT OnNotify(NMHDR* nm) {
     }
     return 0;
 }
-
-// ------------------------------------------------------------- main window ----
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
@@ -3950,7 +3747,6 @@ static int HitBtn(POINT p) {
     if (g_tab != 1 && PtInRect(&b, p) && (g_tab == 6 || g_tab == 2 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
     return -1;
 }
-
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
         case WM_CREATE: {
@@ -3980,34 +3776,31 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             CreateServicesList(h);
             CreateStartupList(h);
             CreateHistoryList(h);
-            RebuildGdi();                                   // now also fonts + row height for the lists
+            RebuildGdi();                                   
             ComputeChrome();
-
             SHFILEINFOW sfi{};
             g_sysIL = (HIMAGELIST)SHGetFileInfoW(L"C:\\", 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
             SHFILEINFOW gi{};
             if (SHGetFileInfoW(L"x.exe", FILE_ATTRIBUTE_NORMAL, &gi, sizeof gi,
                                SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) g_genericIcon = gi.iIcon;
-
             SHSTOCKICONINFO sii{}; sii.cbSize = sizeof sii;
             if (SUCCEEDED(SHGetStockIconInfo(SIID_USERS, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &sii))) g_userIcon = sii.iSysImageIndex;
-            {   // the gear icon of the Services console
+            {   
                 wchar_t sd[MAX_PATH]; UINT len = GetSystemDirectoryW(sd, MAX_PATH);
                 ExtractIconExW((std::wstring(sd, len) + L"\\filemgmt.dll").c_str(), 0, &g_svcIcon, nullptr, 1);
             }
-
             HistoryLoad();
             UpdateMetered();
             InitDisks();
-            SetTimer(h, ID_TIMER_ETW, 60, nullptr);          // start network tracing after the window is up
+            SetTimer(h, ID_TIMER_ETW, 60, nullptr);          
             g_worker = std::thread(WorkerMain);
             Layout();
             Refresh();
-            SetTimer(h, ID_TIMER, 400, nullptr);            // quick second sample so numbers appear fast
+            SetTimer(h, ID_TIMER, 400, nullptr);            
             return 0;
         }
         case WM_SIZE:
-            if (w == SIZE_MINIMIZED) { KillTimer(h, ID_TIMER); g_timerSuspended = true; return 0; }   // no wake-ups while minimized
+            if (w == SIZE_MINIMIZED) { KillTimer(h, ID_TIMER); g_timerSuspended = true; return 0; }   
             if (g_timerSuspended) {
                 g_timerSuspended = false;
                 if (!g_paused) { Refresh(); SetTimer(h, ID_TIMER, g_interval, nullptr); }
@@ -4082,6 +3875,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (!r->name.empty()) it->second->name = r->name;
                 it->second->icon = r->icon;
                 InvalidateRect(g_list, nullptr, FALSE);
+                if (g_dlist) InvalidateRect(g_dlist, nullptr, FALSE);
             }
             return 0;
         }
@@ -4130,7 +3924,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_DESTROY:
             KillTimer(h, ID_TIMER);
-            Sample();                      // pick up usage since the last refresh (e.g. while minimized)
+            Sample();                      
             HistorySave();
             PerfShutdown();
             StopEtw();
@@ -4143,18 +3937,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
-
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int nShow) {
     g_inst = hi;
-    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);     // stay responsive when the system is busy
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);     
     typedef BOOL(WINAPI * FnDpi)(HANDLE);
     FnDpi setDpi = (FnDpi)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
-    if (setDpi) setDpi((HANDLE)-4);                                    // per-monitor v2
+    if (setDpi) setDpi((HANDLE)-4);                                    
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&icc);
     InitDarkMode();
-
     g_NtQSI = (PFN_NtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
     if (!g_NtQSI) return 1;
     g_buf = (BYTE*)malloc(g_bufSize);
@@ -4162,27 +3954,22 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int nShow) {
     g_nCpu = (int)std::max<DWORD>(1, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
     wchar_t sd[MAX_PATH]; UINT n = GetSystemWindowsDirectoryW(sd, MAX_PATH);
     g_sysDir = Lower(std::wstring(sd, n)) + L"\\";
-
     HDC sdc = GetDC(nullptr); g_dpi = GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
-
     wchar_t tm[MAX_PATH]; n = GetSystemDirectoryW(tm, MAX_PATH);
     std::wstring tmPath = std::wstring(tm, n) + L"\\Taskmgr.exe";
     HICON icon = ExtractIconW(hi, tmPath.c_str(), 0);
     if (icon == nullptr || icon == (HICON)1) icon = LoadIconW(nullptr, IDI_APPLICATION);
-
     WNDCLASSEXW wc{sizeof wc};
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.hIcon = icon; wc.hIconSm = icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = nullptr;
     wc.lpszClassName = L"TaskMgrDarkWnd";
     RegisterClassExW(&wc);
-
     HWND hw = CreateWindowExW(0, wc.lpszClassName, L"Task Manager", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                               CW_USEDEFAULT, CW_USEDEFAULT, S(880), S(640), nullptr, nullptr, hi, nullptr);
     if (!hw) return 1;
     ShowWindow(hw, nShow);
     UpdateWindow(hw);
-
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     return (int)msg.wParam;
