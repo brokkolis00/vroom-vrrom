@@ -1585,14 +1585,20 @@ static void SetSimple(bool s) {
     LONG_PTR st = GetWindowLongPtrW(g_list, GWL_STYLE);
     if (s) {
         g_prevTab = g_tab;
-        if (g_tab != 0) SetTab(0);                            
         g_fullRc = cur;
         g_simple = true;
         g_hotMenu = g_hotTab = -1;
+        g_tab = 0;
+        ShowWindow(g_list, SW_SHOW);
+        ShowWindow(g_dlist, SW_HIDE);
+        ShowWindow(g_slist, SW_HIDE);
+        ShowWindow(g_blist, SW_HIDE);
+        ShowWindow(g_alist, SW_HIDE);
         for (int i = 0; i < 6; i++) g_colW[i] = ListView_GetColumnWidth(g_list, i);
         for (int i = 1; i < 6; i++) ListView_SetColumnWidth(g_list, i, 0);
         SetWindowLongPtrW(g_list, GWL_STYLE, st | LVS_NOCOLUMNHEADER);
-        ApplyChromeMetrics(); ComputeChrome();
+        ApplyChromeMetrics();
+        ComputeChrome();
         int w, h;
         if (g_smallRc.right > g_smallRc.left) { w = g_smallRc.right - g_smallRc.left; h = g_smallRc.bottom - g_smallRc.top; }
         else {
@@ -1600,6 +1606,25 @@ static void SetSimple(bool s) {
             AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrW(g_main, GWL_STYLE), FALSE, 0, (UINT)g_dpi);
             w = r.right - r.left; h = r.bottom - r.top;
         }
+
+        MoveFit(cur.left, cur.top, w, h);
+        RefreshWindows();
+        Layout();
+        Rebuild();
+        SetFocus(g_list);
+    } else {
+        g_smallRc = cur;
+        g_simple = false;
+        SetWindowLongPtrW(g_list, GWL_STYLE, st & ~(LONG_PTR)LVS_NOCOLUMNHEADER);
+        for (int i = 0; i < 6; i++) ListView_SetColumnWidth(g_list, i, g_colW[i]);
+        ApplyChromeMetrics();
+        ComputeChrome();
+        MoveFit(cur.left, cur.top, g_fullRc.right - g_fullRc.left, g_fullRc.bottom - g_fullRc.top);
+        Layout();
+        SetTab(g_prevTab);
+    }
+    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
         MoveFit(cur.left, cur.top, w, h);
     } else {
         g_smallRc = cur;
