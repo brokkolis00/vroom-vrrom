@@ -1251,7 +1251,7 @@ static void ApplyRows() {
     g_inRefresh = false;
     uint64_t hh = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { hh = (hh ^ v) * 1099511628211ull; };
-    mix(g_rows.size());
+    mix(g_rows.size() | ((uint64_t)(g_simple ? 1 : 0) << 32));
     for (const Row& r : g_rows) {
         mix((uint64_t)r.kind | ((uint64_t)r.group << 8) | ((uint64_t)r.count << 16) |
             ((uint64_t)(r.hung ? 1 : 0) << 40) | ((uint64_t)(r.expanded ? 1 : 0) << 41));
