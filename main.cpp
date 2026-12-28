@@ -1430,6 +1430,7 @@ static HFONT MakeFont(int px, int weight) {
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 static void ApplyChromeMetrics() {
+    if (g_simple) g_summary = false;
     bool bare = g_summary || g_simple;
     g_menuH = bare ? 0 : S(24); g_tabH = bare ? 0 : S(28); g_bottomH = g_summary ? 0 : S(48);
 }
@@ -1589,14 +1590,15 @@ static void SetSimple(bool s) {
         g_simple = true;
         g_hotMenu = g_hotTab = -1;
         g_tab = 0;
-        ShowWindow(g_list, SW_SHOW);
         ShowWindow(g_dlist, SW_HIDE);
         ShowWindow(g_slist, SW_HIDE);
         ShowWindow(g_blist, SW_HIDE);
         ShowWindow(g_alist, SW_HIDE);
+        ShowWindow(g_list, SW_SHOW);
         for (int i = 0; i < 6; i++) g_colW[i] = ListView_GetColumnWidth(g_list, i);
         for (int i = 1; i < 6; i++) ListView_SetColumnWidth(g_list, i, 0);
         SetWindowLongPtrW(g_list, GWL_STYLE, st | LVS_NOCOLUMNHEADER);
+        if (g_hdr) ShowWindow(g_hdr, SW_HIDE);
         ApplyChromeMetrics();
         ComputeChrome();
         int w, h;
@@ -1606,24 +1608,26 @@ static void SetSimple(bool s) {
             AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrW(g_main, GWL_STYLE), FALSE, 0, (UINT)g_dpi);
             w = r.right - r.left; h = r.bottom - r.top;
         }
-
         MoveFit(cur.left, cur.top, w, h);
-        RefreshWindows();
         Layout();
+        SetWindowPos(g_list, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        RefreshWindows();
         Rebuild();
         SetFocus(g_list);
     } else {
         g_smallRc = cur;
         g_simple = false;
         SetWindowLongPtrW(g_list, GWL_STYLE, st & ~(LONG_PTR)LVS_NOCOLUMNHEADER);
+        if (g_hdr) ShowWindow(g_hdr, SW_SHOW);
         for (int i = 0; i < 6; i++) ListView_SetColumnWidth(g_list, i, g_colW[i]);
         ApplyChromeMetrics();
         ComputeChrome();
         MoveFit(cur.left, cur.top, g_fullRc.right - g_fullRc.left, g_fullRc.bottom - g_fullRc.top);
         Layout();
+        SetWindowPos(g_list, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         SetTab(g_prevTab);
     }
-        RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 static void SwitchToApp() {                                   
     if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || g_rows[g_selIdx].kind != 1) return;
