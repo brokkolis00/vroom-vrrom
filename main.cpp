@@ -1,21 +1,20 @@
 // =============================================================================
-//  TaskMgrDark  -  a lightweight, dark-mode take on the Windows 10 Task Manager
-//                  (Processes tab).  Pure Win32 + GDI, no frameworks, no CRT
-//                  heavy lifting, one NtQuerySystemInformation call per refresh.
+//  TaskMgrDark  -  a lightweight, dark-mode take on the Windows 10 Task Manager.
+//  Pure Win32 + GDI, single file, no frameworks.
 //
-//  Build (x64 Native Tools Command Prompt):  build.bat
+//  Build (Visual Studio "Native Tools" prompt, x86 or x64):  build.bat
 //      cl /O2 /GL /MT /EHsc /std:c++17 main.cpp /Fe:TaskMgrDark.exe /link /SUBSYSTEM:WINDOWS /LTCG
 //
+//  Views: Processes / Users (shared list), Performance, App history, Startup, Details,
+//         Services, and the small "Fewer details" list. Only the visible view does extra work.
+//
 //  Data sources
-//    CPU     : per-process kernel+user time deltas (SystemProcessInformation)
-//              total from GetSystemTimes
-//    Memory  : private working set per process, % physical memory in use
-//    Disk    : per-process I/O byte deltas (read+write transfer counts),
-//              total "active time" from IOCTL_DISK_PERFORMANCE (idle time)
-//    Performance tab: CPU / Memory / Disk / Network / GPU graphs (60 s history), data only
-//              gathered while that tab is open (GPU via PDH "GPU Engine" counters + DXGI)
-//    Network : per-process via ETW (NT Kernel Logger, TCP/UDP send/recv) -
-//              needs administrator rights; total utilisation from GetIfTable2
+//    Processes : one NtQuerySystemInformation call per refresh (CPU time deltas, private
+//                working set, I/O byte deltas used as "Disk")
+//    Totals    : GetSystemTimes, GlobalMemoryStatusEx, IOCTL_DISK_PERFORMANCE, GetIfTable2
+//    Network   : per process via a private ETW system-logger session (needs administrator)
+//    GPU       : DXGI adapter list + PDH "GPU Engine" counters (needs a WDDM 2.0 driver)
+//    History   : recorded by this program, saved in %LOCALAPPDATA%\TaskMgrDark
 //
 //  Heat-map colours (the "red when busy" tint, now purple) live in kHeat below.
 // =============================================================================
@@ -184,7 +183,6 @@ static const wchar_t* kTabs[]  = {L"Processes", L"Performance", L"App history", 
 static const wchar_t* kCols[]  = {L"Name", L"Status", L"CPU", L"Memory", L"Disk", L"Network"};
 static const wchar_t* kGroupName[] = {L"Apps", L"Background processes", L"Windows processes"};
 static const int kColW[] = {280, 90, 90, 100, 90, 90};
-static int g_colW[6];
 static RECT g_menuRc[3], g_tabRc[7];
 static int g_tab = 0, g_hotTab = -1, g_hotMenu = -1, g_menuOpen = -1, g_hotBtn = -1, g_downBtn = -1;
 static bool g_trackingMouse = false;
@@ -284,7 +282,7 @@ struct Proc {
     ULONGLONG cpuPrev = 0, ioPrev = 0, mem = 0;
     double cpu = 0, disk = 0, net = 0;
     std::wstring user, desc; bool userTried = false; int arch = 0;   // Details tab: arch 1=x86 2=x64 3=ARM64
-    LONG basePrio = 8; ULONG threads = 0, handles = 0;
+    LONG basePrio = 8; ULONG threads = 0;
 };
 struct Row {
     uint8_t kind = 0;      // 0 group header, 1 app, 2 process, 3 child of app
@@ -383,7 +381,6 @@ static SRWLOCK g_netLock = SRWLOCK_INIT;
 static std::unordered_map<ULONG, ULONGLONG> g_netMap, g_netTmp;
 static TRACEHANDLE g_session = 0, g_trace = INVALID_PROCESSTRACE_HANDLE;
 static std::thread g_etwThread;
-static bool g_etwOk = false;
 static const GUID kTcpIp = {0x9a280ac0, 0xc8e0, 0x11d1, {0x84, 0xe2, 0x00, 0xc0, 0x4f, 0xb9, 0x98, 0xa2}};
 static const GUID kUdpIp = {0xbf3a50c5, 0xa9c9, 0x4988, {0xa0, 0x05, 0x2d, 0xf0, 0xb7, 0xc8, 0x0f, 0x80}};
 static const GUID kSession = {0x6d1f3c2a, 0x8b4e, 0x4d57, {0x9c, 0x1a, 0x5e, 0x2f, 0x7a, 0x90, 0xb3, 0x41}};
@@ -432,7 +429,6 @@ static void StartEtw() {
         PropBuf q; q.init(); ControlTraceW(g_session, kSessionName, q.p(), EVENT_TRACE_CONTROL_STOP);
         g_session = 0; return;
     }
-    g_etwOk = true;
     g_etwThread = std::thread([] { TRACEHANDLE h = g_trace; ProcessTrace(&h, 1, nullptr, nullptr); });
 }
 static void StopEtw() {
@@ -490,13 +486,13 @@ static void SampleCores() {
     g_corePrev = g_coreCur; g_corePrevValid = true;
 }
 
-static HANDLE g_disk[16]; static int g_nDisk = 0; static LONGLONG g_dq[16], g_di[16];
+static HANDLE g_disk[16]; static int g_nDisk = 0;
 static void InitDisks() {
     for (int i = 0; i < 16; i++) {
         wchar_t n[64]; swprintf(n, 64, L"\\\\.\\PhysicalDrive%d", i);
         HANDLE h = CreateFileW(n, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
-            g_disk[g_nDisk] = h; g_dq[g_nDisk] = 0; g_di[g_nDisk] = 0; g_nDisk++;
+            g_disk[g_nDisk] = h; g_nDisk++;
             g_disks.emplace_back(); g_disks.back().num = i;
         }
     }
@@ -660,7 +656,7 @@ static void HistorySave() {
 static void HistoryAdd(const Proc* p, ULONGLONG cpu, ULONGLONG net) {
     if (p->session != g_mySession || (!cpu && !net)) return;
     AppUse& u = g_appUse[p->key];
-    if (u.name != p->name) u.name = p->name;
+    u.name = p->name;
     if (u.path.empty()) u.path = p->path;
     u.cpu += cpu; u.net += net;
     if (g_metered) u.metered += net;
@@ -749,7 +745,7 @@ static void Sample() {
             pr->mem = (ULONGLONG)s->WorkingSetPrivateSize.QuadPart;
             if (!pr->mem) pr->mem = (ULONGLONG)s->WorkingSetSize;
             pr->seen = true; pr->hasWin = false; pr->hung = false;
-            pr->threads = s->NumberOfThreads; pr->handles = s->HandleCount; pr->basePrio = s->BasePriority;
+            pr->threads = s->NumberOfThreads; pr->basePrio = s->BasePriority;
         }
         if (!s->NextEntryOffset) break;
         ptr += s->NextEntryOffset;
@@ -1535,6 +1531,13 @@ static void ApplyChromeMetrics() {
     bool bare = g_summary || g_simple;
     g_menuH = bare ? 0 : S(24); g_tabH = bare ? 0 : S(28); g_bottomH = g_summary ? 0 : S(48);
 }
+static void SetListMetrics(HWND lv) {            // font + row height (an empty 1px image list sets the height)
+    if (!lv) return;
+    SendMessageW(lv, WM_SETFONT, (WPARAM)g_font, TRUE);
+    HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
+    HIMAGELIST old = ListView_SetImageList(lv, il, LVSIL_SMALL);
+    if (old) ImageList_Destroy(old);
+}
 static void RebuildGdi() {
     if (g_font) DeleteObject(g_font);
     if (g_fontB) DeleteObject(g_fontB);
@@ -1549,42 +1552,7 @@ static void RebuildGdi() {
     g_fontPct = MakeFont(MulDiv(13, g_dpi, 72), FW_NORMAL);
     g_penChev = CreatePen(PS_SOLID, std::max(1, S(1)), C_DIM);
     ApplyChromeMetrics(); g_hdrH = S(56); g_dhdrH = S(30); g_rowH = S(24); g_iconPx = S(16);
-    if (g_list) {
-        SendMessageW(g_list, WM_SETFONT, (WPARAM)g_font, TRUE);
-        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);      // controls row height only
-        HIMAGELIST old = ListView_SetImageList(g_list, il, LVSIL_SMALL);
-        if (old) ImageList_Destroy(old);
-    }
-    if (g_dlist) {
-        SendMessageW(g_dlist, WM_SETFONT, (WPARAM)g_font, TRUE);
-        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
-        HIMAGELIST old = ListView_SetImageList(g_dlist, il, LVSIL_SMALL);
-        if (old) ImageList_Destroy(old);
-    }
-    if (g_slist) {
-        SendMessageW(g_slist, WM_SETFONT, (WPARAM)g_font, TRUE);
-        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
-        HIMAGELIST old = ListView_SetImageList(g_slist, il, LVSIL_SMALL);
-        if (old) ImageList_Destroy(old);
-    }
-    if (g_blist) {
-        SendMessageW(g_blist, WM_SETFONT, (WPARAM)g_font, TRUE);
-        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
-        HIMAGELIST old = ListView_SetImageList(g_blist, il, LVSIL_SMALL);
-        if (old) ImageList_Destroy(old);
-    }
-    if (g_flist) {
-        SendMessageW(g_flist, WM_SETFONT, (WPARAM)g_font, TRUE);
-        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
-        HIMAGELIST old = ListView_SetImageList(g_flist, il, LVSIL_SMALL);
-        if (old) ImageList_Destroy(old);
-    }
-    if (g_alist) {
-        SendMessageW(g_alist, WM_SETFONT, (WPARAM)g_font, TRUE);
-        HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
-        HIMAGELIST old = ListView_SetImageList(g_alist, il, LVSIL_SMALL);
-        if (old) ImageList_Destroy(old);
-    }
+    for (HWND lv : {g_list, g_dlist, g_slist, g_blist, g_alist, g_flist}) SetListMetrics(lv);
 }
 
 // -------------------------------------------------------------- dark mode ----
@@ -1610,6 +1578,14 @@ static void DarkWindow(HWND h) {
 }
 
 // ------------------------------------------------------------- layout / UI ----
+static void StyleList(HWND lv) {                  // dark theme shared by every list
+    DarkWindow(lv);
+    SetWindowTheme(lv, L"DarkMode_Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(lv, C_LIST);
+    ListView_SetTextBkColor(lv, C_LIST);
+    ListView_SetTextColor(lv, C_TEXT);
+}
 // =============================================================================
 //  SMALL VIEW ("Fewer details"): its own list control, so it never has to reshape the other views
 // =============================================================================
@@ -1771,10 +1747,7 @@ static void CreateSimpleList(HWND parent) {
     g_flist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | LVS_REPORT | LVS_OWNERDATA |
                               LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
                               0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
-    DarkWindow(g_flist);
-    SetWindowTheme(g_flist, L"DarkMode_Explorer", nullptr);
-    ListView_SetExtendedListViewStyle(g_flist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    ListView_SetBkColor(g_flist, C_LIST);
+    StyleList(g_flist);
     LVCOLUMNW c{}; c.mask = LVCF_WIDTH; c.cx = S(300);
     ListView_InsertColumn(g_flist, 0, &c);
 }
@@ -1825,7 +1798,7 @@ static void Layout() {
     }
 }
 static void ApplyColumnDefaults() {
-    for (int i = 0; i < 6; i++) { g_colW[i] = S(kColW[i]); ListView_SetColumnWidth(g_list, i, g_colW[i]); }
+    for (int i = 0; i < 6; i++) ListView_SetColumnWidth(g_list, i, S(kColW[i]));
 }
 static void SetTab(int t) {
     g_tab = t;
@@ -2160,12 +2133,7 @@ static void CreateDetailsList(HWND parent) {
     g_dlist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
                               LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                               0, 0, 0, 0, parent, nullptr, g_inst, nullptr);          // hidden until the tab is opened
-    DarkWindow(g_dlist);
-    SetWindowTheme(g_dlist, L"DarkMode_Explorer", nullptr);
-    ListView_SetExtendedListViewStyle(g_dlist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    ListView_SetBkColor(g_dlist, C_LIST);
-    ListView_SetTextBkColor(g_dlist, C_LIST);
-    ListView_SetTextColor(g_dlist, C_TEXT);
+    StyleList(g_dlist);
     for (int i = 0; i < DC_N; i++) {
         LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
         c.pszText = (LPWSTR)kDCols[i]; c.cx = S(kDColW[i]); c.iSubItem = i;
@@ -2552,12 +2520,7 @@ static void CreateServicesList(HWND parent) {
     g_slist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
                               LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                               0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
-    DarkWindow(g_slist);
-    SetWindowTheme(g_slist, L"DarkMode_Explorer", nullptr);
-    ListView_SetExtendedListViewStyle(g_slist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    ListView_SetBkColor(g_slist, C_LIST);
-    ListView_SetTextBkColor(g_slist, C_LIST);
-    ListView_SetTextColor(g_slist, C_TEXT);
+    StyleList(g_slist);
     for (int i = 0; i < SV_N; i++) {
         LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
         c.pszText = (LPWSTR)kSCols[i]; c.cx = S(kSColW[i]); c.iSubItem = i;
@@ -2998,12 +2961,7 @@ static void CreateStartupList(HWND parent) {
     g_blist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
                               LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                               0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
-    DarkWindow(g_blist);
-    SetWindowTheme(g_blist, L"DarkMode_Explorer", nullptr);
-    ListView_SetExtendedListViewStyle(g_blist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    ListView_SetBkColor(g_blist, C_LIST);
-    ListView_SetTextBkColor(g_blist, C_LIST);
-    ListView_SetTextColor(g_blist, C_TEXT);
+    StyleList(g_blist);
     for (int i = 0; i < ST_N; i++) {
         LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
         c.pszText = (LPWSTR)kBCols[i]; c.cx = S(kBColW[i]); c.iSubItem = i; c.fmt = LVCFMT_LEFT;
@@ -3202,12 +3160,7 @@ static void CreateHistoryList(HWND parent) {
     g_alist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
                               LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                               0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
-    DarkWindow(g_alist);
-    SetWindowTheme(g_alist, L"DarkMode_Explorer", nullptr);
-    ListView_SetExtendedListViewStyle(g_alist, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    ListView_SetBkColor(g_alist, C_LIST);
-    ListView_SetTextBkColor(g_alist, C_LIST);
-    ListView_SetTextColor(g_alist, C_TEXT);
+    StyleList(g_alist);
     for (int i = 0; i < AH_N; i++) {
         LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
         c.pszText = (LPWSTR)kACols[i]; c.cx = S(kAColW[i]); c.iSubItem = i; c.fmt = ARight(i) ? LVCFMT_RIGHT : LVCFMT_LEFT;
@@ -3715,7 +3668,8 @@ static void PaintPerf(HDC dc, const RECT& c) {
 }
 static bool PerfClick(POINT pt) {
     int top = g_menuH + g_tabH, ih = SideItemH();
-    if (pt.x < 0 || pt.x >= SideW() || pt.y < top) return false;
+    RECT c; GetClientRect(g_main, &c);
+    if (pt.x < 0 || pt.x >= SideW() || pt.y < top || pt.y >= c.bottom - g_bottomH) return false;   // leave the bottom bar's buttons alone
     int i = (pt.y - top) / ih;
     if (i < 0 || i >= (int)g_side.size()) return true;
     g_perfKind = g_side[i].kind; g_perfIdx = g_side[i].idx;
@@ -3822,11 +3776,6 @@ static void PaintMain(HDC dc, const RECT& paint) {
                     RECT tr = st; tr.right -= S(14);
                     Txt(m.dc, t, tr, DT_RIGHT | DT_VCENTER, C_TEXT, g_font);
                 }
-            }
-            else {
-                Fill(dc, ct, C_LIST);
-                wchar_t msg[96]; swprintf(msg, 96, L"The \"%ls\" tab isn't implemented yet.", kTabs[g_tab]);
-                Txt(dc, msg, ct, DT_CENTER | DT_VCENTER, C_DIM, g_font);
             }
         }
     }
@@ -4094,18 +4043,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS |
                                      LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                      0, 0, 0, 0, h, nullptr, g_inst, nullptr);
-            DarkWindow(g_list);
-            SetWindowTheme(g_list, L"DarkMode_Explorer", nullptr);
-            ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            ListView_SetBkColor(g_list, C_LIST);
-            ListView_SetTextBkColor(g_list, C_LIST);
-            ListView_SetTextColor(g_list, C_TEXT);
+            StyleList(g_list);
             for (int i = 0; i < 6; i++) {
                 LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
                 c.pszText = (LPWSTR)kCols[i]; c.cx = S(kColW[i]); c.iSubItem = i;
                 c.fmt = i >= 2 ? LVCFMT_RIGHT : LVCFMT_LEFT;
                 ListView_InsertColumn(g_list, i, &c);
-                g_colW[i] = c.cx;
             }
             g_hdr = ListView_GetHeader(g_list);
             SetWindowSubclass(g_hdr, HeaderProc, 1, 0);
