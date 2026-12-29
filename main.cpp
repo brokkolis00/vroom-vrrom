@@ -1,23 +1,3 @@
-// =============================================================================
-//  TaskMgrDark  -  a lightweight, dark-mode take on the Windows 10 Task Manager.
-//  Pure Win32 + GDI, single file, no frameworks.
-//
-//  Build (Visual Studio "Native Tools" prompt, x86 or x64):  build.bat
-//      cl /O2 /GL /MT /EHsc /std:c++17 main.cpp /Fe:TaskMgrDark.exe /link /SUBSYSTEM:WINDOWS /LTCG
-//
-//  Views: Processes / Users (shared list), Performance, App history, Startup, Details,
-//         Services, and the small "Fewer details" list. Only the visible view does extra work.
-//
-//  Data sources
-//    Processes : one NtQuerySystemInformation call per refresh (CPU time deltas, private
-//                working set, I/O byte deltas used as "Disk")
-//    Totals    : GetSystemTimes, GlobalMemoryStatusEx, IOCTL_DISK_PERFORMANCE, GetIfTable2
-//    Network   : per process via a private ETW system-logger session (needs administrator)
-//    GPU       : DXGI adapter list + PDH "GPU Engine" counters (needs a WDDM 2.0 driver)
-//    History   : recorded by this program, saved in %LOCALAPPDATA%\TaskMgrDark
-//
-//  Heat-map colours (the "red when busy" tint, now purple) live in kHeat below.
-// =============================================================================
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -46,6 +26,17 @@
 #include <sddl.h>
 #include <wtsapi32.h>
 #include <netlistmgr.h>
+#include <shlwapi.h>
+#include <tlhelp32.h>
+#include <wct.h>
+#ifndef WCT_MAX_NODE_COUNT
+#define WCT_MAX_NODE_COUNT 16
+#endif
+#ifndef WCT_OUT_OF_PROC_FLAG
+#define WCT_OUT_OF_PROC_FLAG 0x1
+#define WCT_OUT_OF_PROC_COM_FLAG 0x2
+#define WCT_OUT_OF_PROC_CS_FLAG 0x4
+#endif
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wmistr.h>
@@ -86,12 +77,12 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "shlwapi.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(linker, "/MANIFESTUAC:\"level='highestAvailable' uiAccess='false'\"")
 
-// ------------------------------------------------------------------ theme ----
-static const COLORREF C_CHROME = RGB(32, 32, 32);     // menu / tabs / bottom bar / header
-static const COLORREF C_LIST   = RGB(25, 25, 25);     // list background
+static const COLORREF C_CHROME = RGB(32, 32, 32);
+static const COLORREF C_LIST   = RGB(25, 25, 25);
 static const COLORREF C_TEXT   = RGB(235, 235, 235);
 static const COLORREF C_DIM    = RGB(160, 160, 160);
 static const COLORREF C_LINE   = RGB(62, 62, 62);
@@ -100,7 +91,6 @@ static const COLORREF C_SEL    = RGB(38, 79, 120);
 static const COLORREF C_GROUP  = RGB(96, 165, 250);
 static const COLORREF C_ACCENT = RGB(76, 140, 230);
 
-// Heat-map ramp: low usage -> faint amber, medium -> orange-brown, high -> PURPLE.
 struct HeatStop { float t; int r, g, b; };
 static const HeatStop kHeat[] = {
     {0.00f,  48,  42,  24},
@@ -125,7 +115,6 @@ static COLORREF Heat(float t) {
 static COLORREF Brighten(COLORREF c, int d) {
     return RGB(std::min(255, GetRValue(c) + d), std::min(255, GetGValue(c) + d), std::min(255, GetBValue(c) + d));
 }
-// value -> 0..1 heat
 static float TCpu(double v)  { return v <= 0.04 ? 0.f : (float)std::min(1.0, std::sqrt(v / 100.0)); }
 static float TMem(ULONGLONG b) {
     double mb = (double)b / 1048576.0;
@@ -136,7 +125,6 @@ static float TDisk(double mbps) { return mbps <= 0.01 ? 0.f : (float)std::min(1.
 static float TNet(double mbit)  { return mbit <= 0.01 ? 0.f : (float)std::min(1.0, std::sqrt(mbit / 100.0)); }
 static float THdr(double pct)   { return pct <= 0.0 ? 0.f : (float)std::min(1.0, std::sqrt(pct / 100.0)); }
 
-// ---------------------------------------------------------------- globals ----
 enum {
     ID_TIMER = 1, ID_TIMER_ETW = 2,
     IDM_RUN = 100, IDM_EXIT, IDM_TOP, IDM_REFRESH,
@@ -151,12 +139,13 @@ enum {
     IDM_U_DISCONNECT, IDM_U_SIGNOFF, IDM_U_MANAGE,
     IDM_A_OPENLOC, IDM_A_SEARCH, IDM_A_PROPS, IDM_A_DELETE,
     IDM_SWITCH, IDM_GROUPTYPE,
-    IDM_F_END, IDM_F_OPENLOC, IDM_F_SEARCH, IDM_F_PROPS
+    IDM_F_END, IDM_F_OPENLOC, IDM_F_SEARCH, IDM_F_PROPS,
+    IDM_X_AFFINITY, IDM_X_UAC, IDM_X_WAIT, IDM_X_SENDMSG, IDM_X_DETAILS, IDM_X_DUMP, IDM_X_MINUSE, IDM_X_HIDEMIN
 };
 static const UINT WM_RESOLVED = WM_APP + 1;
 
 static HINSTANCE g_inst;
-static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr, g_blist, g_bhdr, g_alist, g_ahdr, g_flist;   // d=Details s=Services b=Startup a=App history f=Fewer details
+static HWND g_main, g_list, g_hdr, g_dlist, g_dhdr, g_slist, g_shdr, g_blist, g_bhdr, g_alist, g_ahdr, g_flist;
 static int  g_dpi = 96;
 static inline int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -174,8 +163,11 @@ static void HistoryApply();
 static void HistoryEnter();
 static void SetSimple(bool s);
 static void SimpleTick();
-static int g_userIcon = -1;            // Users tab
-static HICON g_svcIcon = nullptr;      // Services tab gear
+static void ColumnMenu(HWND hdr);
+static void SetSpeed(int cmd);
+static bool g_minOnUse = false, g_hideMin = false;
+static int g_userIcon = -1;
+static HICON g_svcIcon = nullptr;
 static void SetTab(int t);
 
 static const wchar_t* kMenus[] = {L"File", L"Options", L"View"};
@@ -190,9 +182,9 @@ static bool g_trackingMouse = false;
 static bool g_topmost = false, g_simple = false;
 static UINT g_interval = 1000;
 static bool g_paused = false, g_firstTick = true, g_timerSuspended = false;
-static bool g_groupByType = true;              // View > Group by type (Processes tab)
-static bool g_groupPref = true;                // the user's menu choice; sorting by another column ungroups for a while
-static bool g_summary = false;                 // Performance tab 'graph summary' (small) view
+static bool g_groupByType = true;
+static bool g_groupPref = true;
+static bool g_summary = false;
 static RECT g_savedRc = {0, 0, 0, 0};
 static int  g_speedCmd = IDM_SPEED_NORMAL;
 
@@ -202,13 +194,11 @@ static bool g_groupCollapsed[3] = {false, false, false};
 static bool g_expandAllPending = false;
 static std::unordered_set<std::wstring> g_expanded;
 
-// header numbers
 static double g_hdrPct[4];
 static float  g_hdrT[4];
 static wchar_t g_hdrTxt[4][16];
 static int g_hdrHot = -1;
 
-// --------------------------------------------------------------- GDI utils ----
 static inline void Fill(HDC dc, const RECT& r, COLORREF c) {
     SetBkColor(dc, c);
     ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &r, nullptr, 0, nullptr);
@@ -225,7 +215,7 @@ static void Txt(HDC dc, const wchar_t* s, RECT r, UINT fl, COLORREF c, HFONT f) 
     SetBkMode(dc, TRANSPARENT);
     DrawTextW(dc, s, -1, &r, fl | DT_SINGLELINE | DT_NOPREFIX);
 }
-static void Chevron(HDC dc, int x, int y, int s, int dir /*0 right,1 down,2 up*/) {
+static void Chevron(HDC dc, int x, int y, int s, int dir ) {
     HGDIOBJ o = SelectObject(dc, g_penChev);
     POINT p[3];
     if (dir == 0)      { p[0] = {x, y};         p[1] = {x + s, y + s};     p[2] = {x, y + 2 * s}; }
@@ -249,11 +239,10 @@ struct MemDC {
     }
 };
 
-// ------------------------------------------------------------ NT structures ----
 typedef LONG NTSTATUS;
 typedef NTSTATUS(NTAPI* PFN_NtQSI)(ULONG, PVOID, ULONG, PULONG);
 struct NT_USTR { USHORT Length, MaximumLength; PWSTR Buffer; };
-struct SPI {  // SYSTEM_PROCESS_INFORMATION (Win10/11 layout)
+struct SPI {
     ULONG NextEntryOffset, NumberOfThreads;
     LARGE_INTEGER WorkingSetPrivateSize;
     ULONG HardFaultCount, NumberOfThreadsHighWatermark;
@@ -272,7 +261,11 @@ struct SPI {  // SYSTEM_PROCESS_INFORMATION (Win10/11 layout)
                   ReadTransferCount, WriteTransferCount, OtherTransferCount;
 };
 
-// ---------------------------------------------------------- process model ----
+struct NT_THREAD { LARGE_INTEGER KernelTime, UserTime, CreateTime; ULONG WaitTime; PVOID StartAddress; HANDLE Pid, Tid;
+                   LONG Priority, BasePriority; ULONG ContextSwitches, State, WaitReason; };
+static_assert(sizeof(SPI) == (sizeof(void*) == 8 ? 0x100 : 0xB8), "SPI layout");
+static_assert(sizeof(NT_THREAD) == (sizeof(void*) == 8 ? 0x50 : 0x40), "thread layout");
+
 struct Proc {
     DWORD pid = 0, ppid = 0, session = 0;
     LONGLONG create = 0;
@@ -281,11 +274,11 @@ struct Proc {
     bool seen = false, hasWin = false, hung = false, isWin = false;
     ULONGLONG cpuPrev = 0, ioPrev = 0, mem = 0;
     double cpu = 0, disk = 0, net = 0;
-    std::wstring user, desc; bool userTried = false; int arch = 0;   // Details tab: arch 1=x86 2=x64 3=ARM64
-    LONG basePrio = 8; ULONG threads = 0;
+    std::wstring user, desc; bool userTried = false; int arch = 0;
+    LONG basePrio = 8; ULONG threads = 0; bool suspended = false; int uac = 0;
 };
 struct Row {
-    uint8_t kind = 0;      // 0 group header, 1 app, 2 process, 3 child of app
+    uint8_t kind = 0;
     uint8_t group = 0;
     bool expandable = false, expanded = false, hung = false;
     int count = 1, aux = 0, user = -1;
@@ -304,7 +297,7 @@ static LONGLONG g_qpcFreq, g_prevQpc;
 static int g_nCpu = 1;
 static std::wstring g_sysDir;
 
-static void SearchOnline(const std::wstring& what) {       // percent-encode (UTF-8) so &, #, + etc. survive
+static void SearchOnline(const std::wstring& what) {
     char u[1024];
     int n = WideCharToMultiByte(CP_UTF8, 0, what.c_str(), -1, u, sizeof u, nullptr, nullptr);
     std::wstring q = L"https://www.bing.com/search?q=";
@@ -316,7 +309,7 @@ static void SearchOnline(const std::wstring& what) {       // percent-encode (UT
     ShellExecuteW(nullptr, L"open", q.c_str(), nullptr, nullptr, SW_SHOW);
 }
 static std::wstring Lower(std::wstring s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
-static bool SameProc(DWORD pid, LONGLONG create) {      // is it still the same process (not exited / PID reused)?
+static bool SameProc(DWORD pid, LONGLONG create) {
     auto it = g_procs.find(pid);
     return it != g_procs.end() && it->second->create == create;
 }
@@ -329,7 +322,6 @@ static std::wstring QueryPath(DWORD pid) {
     return r;
 }
 
-// ------------------------------------------------- background icon/name worker ----
 struct Req { DWORD pid; LONGLONG create; std::wstring path; };
 struct Res { DWORD pid; LONGLONG create; std::wstring name; int icon; };
 static std::mutex g_qm; static std::condition_variable g_qcv; static std::deque<Req> g_q; static bool g_quit = false;
@@ -376,7 +368,6 @@ static void WorkerMain() {
     CoUninitialize();
 }
 
-// ------------------------------------------------------------- ETW network ----
 static SRWLOCK g_netLock = SRWLOCK_INIT;
 static std::unordered_map<ULONG, ULONGLONG> g_netMap, g_netTmp;
 static TRACEHANDLE g_session = 0, g_trace = INVALID_PROCESSTRACE_HANDLE;
@@ -396,7 +387,7 @@ struct PropBuf {
         t->Wnode.Guid = kSession;
         t->Wnode.ClientContext = 1;
         t->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        t->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | 0x02000000;      // EVENT_TRACE_SYSTEM_LOGGER_MODE
+        t->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | 0x02000000;
         t->EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
         t->FlushTimer = 1;
         t->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
@@ -404,10 +395,10 @@ struct PropBuf {
 };
 static void WINAPI EtwCb(PEVENT_RECORD r) {
     UCHAR op = r->EventHeader.EventDescriptor.Opcode;
-    if (op != 10 && op != 11 && op != 26 && op != 27) return;       // send/recv v4/v6
+    if (op != 10 && op != 11 && op != 26 && op != 27) return;
     if (!IsEqualGUID(r->EventHeader.ProviderId, kTcpIp) && !IsEqualGUID(r->EventHeader.ProviderId, kUdpIp)) return;
     if (r->UserDataLength < 8) return;
-    const ULONG* d = (const ULONG*)r->UserData;                      // [0]=pid [1]=size
+    const ULONG* d = (const ULONG*)r->UserData;
     AcquireSRWLockExclusive(&g_netLock);
     g_netMap[d[0]] += d[1];
     ReleaseSRWLockExclusive(&g_netLock);
@@ -415,11 +406,11 @@ static void WINAPI EtwCb(PEVENT_RECORD r) {
 static void StartEtw() {
     PropBuf pb; pb.init();
     ULONG st = StartTraceW(&g_session, kSessionName, pb.p());
-    if (st == ERROR_ALREADY_EXISTS) {                  // left over from a run that didn't shut down cleanly
+    if (st == ERROR_ALREADY_EXISTS) {
         PropBuf q; q.init(); ControlTraceW(0, kSessionName, q.p(), EVENT_TRACE_CONTROL_STOP);
         pb.init(); st = StartTraceW(&g_session, kSessionName, pb.p());
     }
-    if (st != ERROR_SUCCESS) return;                   // not elevated
+    if (st != ERROR_SUCCESS) return;
     EVENT_TRACE_LOGFILEW lf{};
     lf.LoggerName = (LPWSTR)kSessionName;
     lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
@@ -440,13 +431,11 @@ static void StopEtw() {
     g_session = 0;
 }
 
-// ---------------------------------------------------------- system totals ----
-// ---- history + per-device data for the Performance tab (collected cheaply on every sample) ----
-struct Hist {                      // ring buffer of the last 240 samples
+struct Hist {
     enum { N = 240 };
     float v[N]; int head = 0, cnt = 0;
     void push(float x) { v[head] = x; head = (head + 1) % N; if (cnt < N) cnt++; }
-    float at(int back) const { return v[(head - 1 - back + 2 * N) % N]; }   // 0 = newest
+    float at(int back) const { return v[(head - 1 - back + 2 * N) % N]; }
 };
 struct DiskInfo {
     int num = 0; bool hasPrev = false; DISK_PERFORMANCE prev{};
@@ -466,14 +455,14 @@ static std::vector<NetIf> g_nifs;
 static Hist g_hCpu, g_hKernel, g_hMem;
 static double g_kernelPct = 0;
 
-struct SPPI { LARGE_INTEGER Idle, Kernel, User, Dpc, Interrupt; ULONG IntCount; };   // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
+struct SPPI { LARGE_INTEGER Idle, Kernel, User, Dpc, Interrupt; ULONG IntCount; };
 static std::vector<SPPI> g_coreCur, g_corePrev;
 static std::vector<Hist> g_coreHist;
 static bool g_corePrevValid = false;
 static void SampleCores() {
     if (g_coreCur.empty()) { g_coreCur.resize(g_nCpu); g_corePrev.resize(g_nCpu); g_coreHist.resize(g_nCpu); }
     ULONG ret = 0;
-    if (g_NtQSI(8 /*SystemProcessorPerformanceInformation*/, g_coreCur.data(), (ULONG)(g_coreCur.size() * sizeof(SPPI)), &ret) < 0) return;
+    if (g_NtQSI(8 , g_coreCur.data(), (ULONG)(g_coreCur.size() * sizeof(SPPI)), &ret) < 0) return;
     if (g_corePrevValid) {
         for (size_t i = 0; i < g_coreCur.size(); i++) {
             double dk = (double)(g_coreCur[i].Kernel.QuadPart - g_corePrev[i].Kernel.QuadPart) +
@@ -556,7 +545,6 @@ static double SampleNetUtil(double dt) {
 }
 static ULONGLONG FT(const FILETIME& f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 
-// ----------------------------------------------------------------- sampling ----
 static BOOL CALLBACK EnumWnd(HWND h, LPARAM) {
     if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || h == GetShellWindow()) return TRUE;
     LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -568,7 +556,7 @@ static BOOL CALLBACK EnumWnd(HWND h, LPARAM) {
     auto it = g_procs.find(pid);
     if (it == g_procs.end()) return TRUE;
     Proc* p = it->second.get();
-    if (_wcsicmp(p->image.c_str(), L"ApplicationFrameHost.exe") == 0) {     // UWP: real owner is the CoreWindow's process
+    if (_wcsicmp(p->image.c_str(), L"ApplicationFrameHost.exe") == 0) {
         HWND core = FindWindowExW(h, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
         if (!core) return TRUE;
         DWORD pid2 = 0; GetWindowThreadProcessId(core, &pid2);
@@ -587,9 +575,8 @@ static void RefreshWindows() { g_wins.clear(); EnumWindows(EnumWnd, 0); }
 static double g_cpuTotal = 0, g_memPct = 0, g_diskPct = 0, g_netPct = 0;
 static ULONGLONG g_pI, g_pK, g_pU;
 
-// ---- App history: usage per app, recorded while this program runs and saved between runs ----
 struct AppUse { std::wstring name, path; ULONGLONG cpu = 0, net = 0, metered = 0; int icon = -2; };
-static std::unordered_map<std::wstring, AppUse> g_appUse;       // key = lower-case exe path
+static std::unordered_map<std::wstring, AppUse> g_appUse;
 static FILETIME g_histSince;
 static bool g_histDirty = false, g_metered = false;
 static DWORD g_mySession = 0;
@@ -662,7 +649,7 @@ static void HistoryAdd(const Proc* p, ULONGLONG cpu, ULONGLONG net) {
     if (g_metered) u.metered += net;
     g_histDirty = true;
 }
-static void UpdateMetered() {       // is the current internet connection marked as metered?
+static void UpdateMetered() {
     static const GUID clsid = {0xDCB00C01, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
     static const GUID iid = {0xDCB00008, 0x570F, 0x4A9B, {0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B}};
     static INetworkCostManager* m = nullptr;
@@ -680,7 +667,7 @@ static void Sample() {
 
     ULONG ret = 0; NTSTATUS st;
     for (;;) {
-        st = g_NtQSI(5 /*SystemProcessInformation*/, g_buf, (ULONG)g_bufSize, &ret);
+        st = g_NtQSI(5 , g_buf, (ULONG)g_bufSize, &ret);
         if (st == (NTSTATUS)0xC0000004) {
             g_bufSize = (size_t)ret + (256 << 10);
             BYTE* nb = (BYTE*)realloc(g_buf, g_bufSize);
@@ -745,6 +732,9 @@ static void Sample() {
             pr->mem = (ULONGLONG)s->WorkingSetPrivateSize.QuadPart;
             if (!pr->mem) pr->mem = (ULONGLONG)s->WorkingSetSize;
             pr->seen = true; pr->hasWin = false; pr->hung = false;
+            const NT_THREAD* th = (const NT_THREAD*)(ptr + sizeof(SPI));
+            pr->suspended = s->NumberOfThreads > 0;
+            for (ULONG k = 0; k < s->NumberOfThreads && pr->suspended; k++) pr->suspended = th[k].State == 5 && th[k].WaitReason == 5;
             pr->threads = s->NumberOfThreads; pr->basePrio = s->BasePriority;
         }
         if (!s->NextEntryOffset) break;
@@ -756,9 +746,8 @@ static void Sample() {
         else { it->second->seen = false; ++it; }
     }
 
-    if (g_simple || g_tab == 0 || g_tab == 4 || g_tab == 5) RefreshWindows();   // window info is only needed by the Processes / Details tabs
+    if (g_simple || g_tab == 0 || g_tab == 4 || g_tab == 5) RefreshWindows();
 
-    // totals ---------------------------------------------------------------
     FILETIME fi, fk, fu;
     if (GetSystemTimes(&fi, &fk, &fu)) {
         ULONGLONG I = FT(fi), K = FT(fk), U = FT(fu);
@@ -784,21 +773,16 @@ static void Sample() {
     }
 }
 
-// =============================================================================
-//  PERFORMANCE TAB - hardware info + live data
-//  Only gathered while the tab is visible (except the cheap CPU/mem/disk/net
-//  history above), so the Processes tab pays nothing for it.
-// =============================================================================
 static const COLORREF P_CPU  = RGB(36, 146, 208);
 static const COLORREF P_MEM  = RGB(170, 70, 215);
 static const COLORREF P_DISK = RGB(90, 190, 40);
 static const COLORREF P_NET  = RGB(214, 125, 45);
-static const COLORREF P_GPU  = RGB(65, 125, 255);     // GPU / 3D graph line: blue
+static const COLORREF P_GPU  = RGB(65, 125, 255);
 
-struct SideItem { int kind, idx; };                   // kind: 0 cpu, 1 memory, 2 disk, 3 network, 4 gpu
+struct SideItem { int kind, idx; };
 static std::vector<SideItem> g_side;
 static int g_perfKind = 0, g_perfIdx = 0;
-static bool g_perfInit = false, g_cpuLogical = false, g_showKernel = true;
+static bool g_perfInit = false, g_cpuLogical = false, g_showKernel = false;
 static unsigned g_perfTicks = 0;
 
 struct CpuInfo {
@@ -855,7 +839,7 @@ static void LoadCpuInfo() {
     g_cpu.virt = IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != 0;
 }
 
-static void LoadSmbios() {   // memory speed / slots / form factor from the SMBIOS type-17 records
+static void LoadSmbios() {
     UINT sz = GetSystemFirmwareTable(0x52534D42, 0, nullptr, 0);
     if (sz < 8) return;
     std::vector<BYTE> b(sz);
@@ -953,7 +937,6 @@ static void LoadDisks() {
     }
 }
 
-// ---- network addresses (refreshed every few seconds while the tab is open) ----
 static void UpdateIps() {
     ULONG sz = 0;
     GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &sz);
@@ -979,7 +962,6 @@ static void UpdateIps() {
     }
 }
 
-// ---- GPU: adapter list from DXGI, utilisation + memory from the "GPU Engine" PDH counters ----
 struct GpuAdapter { std::wstring name, driver, luidKey; ULONGLONG ded = 0, shared = 0; };
 static std::vector<GpuAdapter> g_gpus;
 enum { GE_3D, GE_COPY, GE_DEC, GE_ENC, GE_PROC, GE_N };
@@ -1040,21 +1022,21 @@ static bool PdhArray(PDH_HCOUNTER c, PDH_FMT_COUNTERVALUE_ITEM_W*& items, DWORD&
 static bool PdhValid(const PDH_FMT_COUNTERVALUE_ITEM_W& it) {
     return it.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || it.FmtValue.CStatus == PDH_CSTATUS_NEW_DATA;
 }
-static bool NameHas(const wchar_t* nm, const std::wstring& needle) {      // needle must be lower-case
+static bool NameHas(const wchar_t* nm, const std::wstring& needle) {
     if (needle.empty()) return true;
     wchar_t buf[256]; size_t n = wcslen(nm); if (n > 255) n = 255;
     memcpy(buf, nm, n * sizeof(wchar_t)); buf[n] = 0;
     CharLowerBuffW(buf, (DWORD)n);
     return wcsstr(buf, needle.c_str()) != nullptr;
 }
-static int g_gInst = 0;                                                      // engine instances the driver reports
+static int g_gInst = 0;
 static void GpuSample() {
     if (!g_gpuOk || PdhCollectQueryData(g_gQ) != ERROR_SUCCESS) return;
     const std::wstring want = g_gpus.empty() ? std::wstring() : g_gpus[0].luidKey;
     PDH_FMT_COUNTERVALUE_ITEM_W* it = nullptr; DWORD n = 0;
     if (PdhArray(g_gcEng, it, n)) {
         g_gInst = (int)n;
-        bool filter = false;                       // filter by adapter only if some instance really matches it
+        bool filter = false;
         if (!want.empty()) for (DWORD i = 0; i < n && !filter; i++) if (it[i].szName && NameHas(it[i].szName, want)) filter = true;
         struct E { int type; double sum; };
         static std::unordered_map<std::wstring, E> eng;
@@ -1111,7 +1093,7 @@ static void BuildSide() {
     if (!found) { g_perfKind = 0; g_perfIdx = 0; }
 }
 static void PerfLive() {
-    struct PPI { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };   // PROCESSOR_POWER_INFORMATION
+    struct PPI { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };
     std::vector<PPI> ppi(g_nCpu);
     if (CallNtPowerInformation(ProcessorInformation, nullptr, 0, ppi.data(), (ULONG)(ppi.size() * sizeof(PPI))) == 0) {
         ULONGLONG s = 0; for (auto& p : ppi) s += p.CurrentMhz;
@@ -1155,7 +1137,6 @@ static void PerfTick() {
 }
 static void PerfShutdown() { if (g_gQ) { PdhCloseQuery(g_gQ); g_gQ = nullptr; } }
 
-// ----------------------------------------------------------- row building ----
 static bool RowLess(const Row& a, const Row& b) {
     int c = 0;
     switch (g_sortCol) {
@@ -1177,7 +1158,6 @@ static Row MakeRow(uint8_t kind, Proc* p) {
     return r;
 }
 
-// ---- Users tab rows: one expandable row per signed-in user (kind 4) with their processes (kind 3) ----
 struct UserSess { DWORD id; std::wstring name; bool disconnected; };
 static std::vector<UserSess> g_users;
 static std::unordered_set<DWORD> g_userExpanded;
@@ -1187,7 +1167,7 @@ static void BuildUserRows() {
     WTS_SESSION_INFOW* si = nullptr; DWORD n = 0;
     if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &si, &n)) {
         for (DWORD i = 0; i < n; i++) {
-            if (si[i].SessionId == 0) continue;                       // services session
+            if (si[i].SessionId == 0) continue;
             LPWSTR name = nullptr; DWORD bytes = 0;
             if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, si[i].SessionId, WTSUserName, &name, &bytes)) {
                 if (name && name[0]) g_users.push_back({si[i].SessionId, name, si[i].State == WTSDisconnected});
@@ -1271,7 +1251,7 @@ static void BuildRows() {
     g_expandAllPending = false;
     std::sort(appRows.begin(), appRows.end(), RowLess);
 
-    if (!g_groupByType) {                       // one flat list, sorted across apps and processes
+    if (!g_groupByType) {
         static std::vector<Row> all;
         all = appRows;
         all.insert(all.end(), bg.begin(), bg.end());
@@ -1312,7 +1292,6 @@ static void BuildRows() {
     if (!win.empty()) { header(2, (int)win.size()); if (!g_groupCollapsed[2]) for (auto& r : win) g_rows.push_back(r); }
 }
 
-// --------------------------------------------------------------- selection ----
 static struct { bool has = false; int kind = 0, group = 0; DWORD pid = 0; std::wstring key; } g_sel;
 static int g_selIdx = -1;
 static bool g_inRefresh = false;
@@ -1345,7 +1324,6 @@ static void ApplyRows() {
     }
     g_selIdx = found;
     g_inRefresh = false;
-    // Only repaint what visibly changed. Values are shown rounded, so an idle system repaints almost nothing.
     uint64_t hh = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { hh = (hh ^ v) * 1099511628211ull; };
     mix(g_rows.size());
@@ -1354,6 +1332,7 @@ static void ApplyRows() {
             ((uint64_t)(r.hung ? 1 : 0) << 40) | ((uint64_t)(r.expanded ? 1 : 0) << 41));
         mix(r.p ? r.p->pid : 0); mix((uint64_t)r.aux);
         if (r.kind == 4) mix(g_users[r.user].disconnected ? 1 : 0);
+        mix(r.p && r.p->suspended ? 1 : 0);
         mix((uint64_t)(r.cpu * 10.0 + 0.5)); mix((r.mem * 10) >> 20);
         mix((uint64_t)(r.disk * 10.0 + 0.5)); mix((uint64_t)(r.net * 10.0 + 0.5));
     }
@@ -1368,7 +1347,7 @@ static void ApplyRows() {
 static void Refresh() {
     Sample();
     if (g_simple) SimpleTick();
-    else if (g_tab == 0 || g_tab == 4) { BuildRows(); ApplyRows(); }          // hidden tabs cost nothing
+    else if (g_tab == 0 || g_tab == 4) { BuildRows(); ApplyRows(); }
     else if (g_tab == 1) PerfTick();
     else if (g_tab == 5) DetailsTick();
     else if (g_tab == 6) ServicesTick();
@@ -1376,7 +1355,6 @@ static void Refresh() {
 }
 static void Rebuild() { BuildRows(); ApplyRows(); }
 
-// ------------------------------------------------------------------- text ----
 static void CellText(const Row& r, int col, wchar_t* b, int n) {
     b[0] = 0;
     if (r.kind == 0) { if (col == 0) swprintf(b, n, L"%ls (%d)", kGroupName[r.group], r.count); return; }
@@ -1389,6 +1367,7 @@ static void CellText(const Row& r, int col, wchar_t* b, int n) {
         case 1:
             if (r.kind == 4) { if (g_users[r.user].disconnected) lstrcpynW(b, L"Disconnected", n); }
             else if (r.hung) lstrcpynW(b, L"Not responding", n);
+            else if (r.p && r.p->suspended) lstrcpynW(b, L"Suspended", n);
             break;
         case 2: if (r.cpu < 0.05) lstrcpynW(b, L"0%", n); else swprintf(b, n, L"%.1f%%", r.cpu); break;
         case 3: { double mb = (double)r.mem / 1048576.0;
@@ -1398,7 +1377,6 @@ static void CellText(const Row& r, int col, wchar_t* b, int n) {
     }
 }
 
-// ------------------------------------------------------ list cell painting ----
 static bool g_curSel = false;
 static int RowLevel(const Row& r) {
     if (r.kind == 0 || r.kind == 4) return 0;
@@ -1464,7 +1442,6 @@ static LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd) {
     return CDRF_DODEFAULT;
 }
 
-// ---------------------------------------------------------- header painting ----
 static void PaintHeader(HWND h, HDC dc) {
     RECT cr; GetClientRect(h, &cr);
     Fill(dc, cr, C_CHROME);
@@ -1494,6 +1471,7 @@ static void PaintHeader(HWND h, HDC dc) {
 }
 static LRESULT CALLBACK HeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     switch (m) {
+        case WM_RBUTTONUP: ColumnMenu(h); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
@@ -1522,7 +1500,6 @@ static LRESULT CALLBACK HeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
     return DefSubclassProc(h, m, w, l);
 }
 
-// ------------------------------------------------------------ GDI lifetime ----
 static HFONT MakeFont(int px, int weight) {
     return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
@@ -1531,7 +1508,7 @@ static void ApplyChromeMetrics() {
     bool bare = g_summary || g_simple;
     g_menuH = bare ? 0 : S(24); g_tabH = bare ? 0 : S(28); g_bottomH = g_summary ? 0 : S(48);
 }
-static void SetListMetrics(HWND lv) {            // font + row height (an empty 1px image list sets the height)
+static void SetListMetrics(HWND lv) {
     if (!lv) return;
     SendMessageW(lv, WM_SETFONT, (WPARAM)g_font, TRUE);
     HIMAGELIST il = ImageList_Create(1, g_rowH, ILC_COLOR32, 1, 1);
@@ -1555,21 +1532,20 @@ static void RebuildGdi() {
     for (HWND lv : {g_list, g_dlist, g_slist, g_blist, g_alist, g_flist}) SetListMetrics(lv);
 }
 
-// -------------------------------------------------------------- dark mode ----
 static void InitDarkMode() {
     HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!ux) return;
     typedef int(WINAPI * FnMode)(int);
     typedef void(WINAPI * FnFlush)();
-    FnMode setMode = (FnMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));   // SetPreferredAppMode / AllowDarkModeForApp
-    FnFlush flush = (FnFlush)GetProcAddress(ux, MAKEINTRESOURCEA(136));   // FlushMenuThemes
-    if (setMode) setMode(2 /*ForceDark*/);
+    FnMode setMode = (FnMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    FnFlush flush = (FnFlush)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    if (setMode) setMode(2 );
     if (flush) flush();
 }
 static void DarkWindow(HWND h) {
     BOOL dark = TRUE;
     if (FAILED(DwmSetWindowAttribute(h, 20, &dark, sizeof dark))) DwmSetWindowAttribute(h, 19, &dark, sizeof dark);
-    COLORREF cap = C_CHROME, txt = RGB(235, 235, 235);       // Windows 11 caption colours (ignored on Win10)
+    COLORREF cap = C_CHROME, txt = RGB(235, 235, 235);
     DwmSetWindowAttribute(h, 35, &cap, sizeof cap);
     DwmSetWindowAttribute(h, 36, &txt, sizeof txt);
     typedef BOOL(WINAPI * FnAllow)(HWND, BOOL);
@@ -1577,8 +1553,7 @@ static void DarkWindow(HWND h) {
     if (allow) allow(h, TRUE);
 }
 
-// ------------------------------------------------------------- layout / UI ----
-static void StyleList(HWND lv) {                  // dark theme shared by every list
+static void StyleList(HWND lv) {
     DarkWindow(lv);
     SetWindowTheme(lv, L"DarkMode_Explorer", nullptr);
     ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -1586,9 +1561,6 @@ static void StyleList(HWND lv) {                  // dark theme shared by every 
     ListView_SetTextBkColor(lv, C_LIST);
     ListView_SetTextColor(lv, C_TEXT);
 }
-// =============================================================================
-//  SMALL VIEW ("Fewer details"): its own list control, so it never has to reshape the other views
-// =============================================================================
 static void DoCommand(int id);
 struct FRow { std::wstring key, name, path; int icon = -1; bool hung = false; };
 static std::vector<FRow> g_frows;
@@ -1598,7 +1570,7 @@ static bool g_fInRefresh = false;
 
 static FRow* FSel() { return (g_fSelIdx >= 0 && g_fSelIdx < (int)g_frows.size()) ? &g_frows[g_fSelIdx] : nullptr; }
 
-static void SimpleTick() {            // one row per app that has a window (this program excluded), by name
+static void SimpleTick() {
     g_frows.clear();
     for (auto& kv : g_procs) {
         const Proc* p = kv.second.get();
@@ -1627,10 +1599,11 @@ static void SwitchToApp() {
         if (it == g_procs.end() || it->second->key != r->key || !IsWindow(w.hwnd)) continue;
         if (IsIconic(w.hwnd)) ShowWindowAsync(w.hwnd, SW_RESTORE);
         SetForegroundWindow(w.hwnd);
+        if (g_minOnUse) ShowWindow(g_main, SW_MINIMIZE);
         return;
     }
 }
-static void SimpleEndTask() {         // ask the app's windows to close; force it if it has stopped responding
+static void SimpleEndTask() {
     FRow* r = FSel();
     if (!r) return;
     bool posted = false;
@@ -1782,12 +1755,12 @@ static void Layout() {
         MoveWindow(g_slist, 0, top, c.right, h, TRUE);
         SendMessageW(g_slist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, h));
     }
-    if (g_blist) {                       // leaves a strip above for the BIOS time
+    if (g_blist) {
         int bh = std::max(0, h - S(26));
         MoveWindow(g_blist, 0, top + S(26), c.right, bh, TRUE);
         SendMessageW(g_blist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, bh));
     }
-    if (g_alist) {                       // two text lines above
+    if (g_alist) {
         int ah = std::max(0, h - S(46));
         MoveWindow(g_alist, 0, top + S(46), c.right, ah, TRUE);
         SendMessageW(g_alist, WM_SIZE, SIZE_RESTORED, MAKELPARAM(c.right, ah));
@@ -1808,7 +1781,7 @@ static void SetTab(int t) {
     ShowWindow(g_blist, t == 3 ? SW_SHOW : SW_HIDE);
     ShowWindow(g_alist, t == 2 ? SW_SHOW : SW_HIDE);
     if (t == 0) g_groupByType = g_groupPref && g_sortCol == 0;
-    if (t == 0 || t == 4) {          // Processes and Users share one list
+    if (t == 0 || t == 4) {
         g_inRefresh = true; ListView_SetItemState(g_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED); g_inRefresh = false;
         g_sel.has = false; g_selIdx = -1;
         RefreshWindows();
@@ -1824,7 +1797,7 @@ static void SetTab(int t) {
     InvalidateRect(g_main, nullptr, FALSE);
 }
 static RECT g_fullRc = {0, 0, 0, 0}, g_smallRc = {0, 0, 0, 0};
-static void MoveFit(int x, int y, int w, int h) {             // move/resize, keeping the window on its monitor
+static void MoveFit(int x, int y, int w, int h) {
     MONITORINFO mi{sizeof mi};
     if (GetMonitorInfoW(MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST), &mi)) {
         const RECT& wa = mi.rcWork;
@@ -1837,7 +1810,7 @@ static void SetSimple(bool s) {
     if (s == g_simple) return;
     if (IsZoomed(g_main)) ShowWindow(g_main, SW_RESTORE);
     RECT cur; GetWindowRect(g_main, &cur);
-    g_simple = s;                                  // set first, so everything triggered below sees the new mode
+    g_simple = s;
     ApplyChromeMetrics(); ComputeChrome();
     if (s) {
         g_fullRc = cur;
@@ -1860,19 +1833,16 @@ static void SetSimple(bool s) {
         ShowWindow(g_flist, SW_HIDE);
         MoveFit(cur.left, cur.top, g_fullRc.right - g_fullRc.left, g_fullRc.bottom - g_fullRc.top);
         Layout();
-        SetTab(g_tab);                             // show and refresh the tab we came from
+        SetTab(g_tab);
     }
     RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
-// =============================================================================
-//  DETAILS TAB - flat process list (like the Windows 10 Details tab)
-// =============================================================================
 static void DoCommand(int id);
 
-enum { DC_NAME, DC_PID, DC_STATUS, DC_USER, DC_CPU, DC_CPUTIME, DC_MEM, DC_THREADS, DC_PRIO, DC_ARCH, DC_DESC, DC_N };
+enum { DC_NAME, DC_PID, DC_STATUS, DC_USER, DC_CPU, DC_CPUTIME, DC_MEM, DC_THREADS, DC_PRIO, DC_ARCH, DC_UAC, DC_DESC, DC_N };
 static const wchar_t* kDCols[DC_N] = {L"Name", L"PID", L"Status", L"User name", L"CPU", L"CPU time",
-                                      L"Memory (private working set)", L"Threads", L"Base priority", L"Architecture", L"Description"};
-static const int kDColW[DC_N] = {190, 64, 100, 130, 60, 90, 200, 70, 100, 100, 320};
+                                      L"Memory (private working set)", L"Threads", L"Base priority", L"Architecture", L"UAC virtualization", L"Description"};
+static const int kDColW[DC_N] = {190, 64, 100, 130, 60, 90, 200, 70, 100, 100, 130, 320};
 static bool DRight(int c) { return c == DC_PID || c == DC_CPU || c == DC_CPUTIME || c == DC_MEM || c == DC_THREADS; }
 
 static std::vector<Proc*> g_drows;
@@ -1883,7 +1853,6 @@ static DWORD g_dSelPid = 0; static LONGLONG g_dSelCreate = 0;
 
 static Proc* DSel() { return (g_dSelIdx >= 0 && g_dSelIdx < (int)g_drows.size()) ? g_drows[g_dSelIdx] : nullptr; }
 
-// ---- user name + architecture (looked up once per process, only when the tab is used) ----
 static int NativeArch() {
     static int a = -1;
     if (a < 0) {
@@ -1902,7 +1871,9 @@ static void ResolveUser(Proc* p) {
     if (IsWow64Process(h, &wow)) p->arch = wow ? 1 : NativeArch();
     HANDLE tok = nullptr;
     if (OpenProcessToken(h, TOKEN_QUERY, &tok)) {
-        DWORD len = 0;
+        DWORD len = 0, allowed = 0, enabled = 0, got = 0;
+        if (GetTokenInformation(tok, (TOKEN_INFORMATION_CLASS)23, &allowed, sizeof allowed, &got) && allowed)
+            p->uac = GetTokenInformation(tok, (TOKEN_INFORMATION_CLASS)24, &enabled, sizeof enabled, &got) && enabled ? 1 : 2;
         GetTokenInformation(tok, TokenUser, nullptr, 0, &len);
         if (len) {
             std::vector<BYTE> b(len);
@@ -1924,7 +1895,6 @@ static void ResolveUser(Proc* p) {
     CloseHandle(h);
 }
 
-// ---- rows ----
 static bool DLess(const Proc* a, const Proc* b) {
     auto cmp = [](double x, double y) { return x < y ? -1 : x > y ? 1 : 0; };
     int c = 0;
@@ -1939,6 +1909,7 @@ static bool DLess(const Proc* a, const Proc* b) {
         case DC_THREADS: c = cmp(a->threads, b->threads); break;
         case DC_PRIO: c = cmp(a->basePrio, b->basePrio); break;
         case DC_ARCH: c = cmp(a->arch, b->arch); break;
+        case DC_UAC: c = cmp(a->uac, b->uac); break;
         case DC_DESC: c = _wcsicmp(a->desc.c_str(), b->desc.c_str()); break;
     }
     if (!g_dSortAsc) c = -c;
@@ -1952,7 +1923,7 @@ static void DetailsBuild() {
         g_idleProc.userTried = true; g_idleProc.basePrio = 0; g_idleProc.arch = NativeArch();
     }
     g_idleProc.cpu = std::max(0.0, 100.0 - g_cpuTotal);
-    g_idleProc.cpuPrev = g_pI;                               // total idle time across all CPUs
+    g_idleProc.cpuPrev = g_pI;
     g_idleProc.threads = (ULONG)g_nCpu;
     g_drows.clear();
     g_drows.push_back(&g_idleProc);
@@ -1983,7 +1954,7 @@ static void DetailsApply() {
     mix(g_drows.size());
     for (const Proc* p : g_drows) {
         mix(p->pid); mix((uint64_t)(p->cpu + 0.5)); mix(p->cpuPrev / 10000000ull); mix(p->mem >> 10);
-        mix(p->threads); mix((uint64_t)p->basePrio); mix(p->hung ? 1 : 0);
+        mix(p->threads); mix((uint64_t)p->basePrio); mix(p->hung ? 1 : 0); mix((p->suspended ? 1 : 0) + 2 * p->uac);
         mix(p->user.size() + 31 * p->desc.size() + 977 * (uint64_t)p->arch);
     }
     hh = hh * 31 + (uint64_t)g_dSortCol * 2 + (g_dSortAsc ? 1 : 0);
@@ -1993,7 +1964,6 @@ static void DetailsApply() {
 static void DetailsTick() { DetailsBuild(); DetailsApply(); }
 static void DetailsEnter() { DetailsTick(); InvalidateRect(g_dlist, nullptr, FALSE); }
 
-// ---- text ----
 static void FmtThousands(ULONGLONG v, wchar_t* o, int n, const wchar_t* suffix) {
     wchar_t t[32]; swprintf(t, 32, L"%llu", v);
     wchar_t r[48]; int len = (int)wcslen(t), k = 0;
@@ -2009,7 +1979,7 @@ static void DCellText(const Proc* p, int col, wchar_t* b, int n) {
     switch (col) {
         case DC_NAME: lstrcpynW(b, p->image.c_str(), n); break;
         case DC_PID: swprintf(b, n, L"%lu", (unsigned long)p->pid); break;
-        case DC_STATUS: lstrcpynW(b, p->hung ? L"Not responding" : L"Running", n); break;
+        case DC_STATUS: lstrcpynW(b, p->hung ? L"Not responding" : p->suspended ? L"Suspended" : L"Running", n); break;
         case DC_USER: lstrcpynW(b, p->user.c_str(), n); break;
         case DC_CPU: swprintf(b, n, L"%02d", (int)(p->cpu + 0.5)); break;
         case DC_CPUTIME: {
@@ -2031,11 +2001,11 @@ static void DCellText(const Proc* p, int col, wchar_t* b, int n) {
             }
             break;
         case DC_ARCH: lstrcpynW(b, p->arch == 1 ? L"x86" : p->arch == 2 ? L"x64" : p->arch == 3 ? L"ARM64" : L"", n); break;
+        case DC_UAC: lstrcpynW(b, p->uac == 1 ? L"Enabled" : p->uac == 2 ? L"Disabled" : L"Not allowed", n); break;
         case DC_DESC: lstrcpynW(b, p->desc.c_str(), n); break;
     }
 }
 
-// ---- painting ----
 static void DrawDCell(NMLVCUSTOMDRAW* cd) {
     HDC dc = cd->nmcd.hdc;
     int idx = (int)cd->nmcd.dwItemSpec, col = cd->iSubItem;
@@ -2097,6 +2067,7 @@ static void PaintHeaderPlain(HWND h, HDC dc, const PlainHdr* c) {
 static LRESULT CALLBACK PlainHeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref) {
     PlainHdr* c = (PlainHdr*)ref;
     switch (m) {
+        case WM_RBUTTONUP: ColumnMenu(h); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
@@ -2132,7 +2103,7 @@ static void ApplyDetailsColumns() {
 static void CreateDetailsList(HWND parent) {
     g_dlist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
                               LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);          // hidden until the tab is opened
+                              0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
     StyleList(g_dlist);
     for (int i = 0; i < DC_N; i++) {
         LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
@@ -2145,7 +2116,6 @@ static void CreateDetailsList(HWND parent) {
     SetWindowSubclass(g_dhdr, PlainHeaderProc, 2, (DWORD_PTR)&g_dHdrCfg);
 }
 
-// ---- actions ----
 static void DOpenLocation() {
     Proc* p = DSel();
     if (!p || p->path.empty()) return;
@@ -2192,7 +2162,7 @@ static void DEndTree() {
                     L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     if (!SameProc(pid, created)) return;
     std::vector<Proc*> order; order.push_back(g_procs[pid].get());
-    for (size_t i = 0; i < order.size(); i++) {                 // children = processes whose parent is this one and that started later
+    for (size_t i = 0; i < order.size(); i++) {
         Proc* cur = order[i];
         for (auto& kv : g_procs) {
             Proc* q = kv.second.get();
@@ -2200,7 +2170,7 @@ static void DEndTree() {
         }
     }
     bool failed = false;
-    for (size_t i = order.size(); i-- > 0;) if (!DKill(order[i]->pid)) failed = true;     // children first
+    for (size_t i = order.size(); i-- > 0;) if (!DKill(order[i]->pid)) failed = true;
     if (failed) MessageBoxW(g_main, L"Some processes could not be terminated.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
 }
 static const DWORD kPrioClass[6] = {REALTIME_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS,
@@ -2220,8 +2190,7 @@ static void DSetPriority(int i) {
         MessageBoxW(g_main, L"Unable to change the priority.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
     if (h) CloseHandle(h);
 }
-static void DDump() {
-    Proc* p = DSel();
+static void DDump(Proc* p) {
     if (!p || p->pid == 0) return;
     typedef BOOL(WINAPI * DumpFn)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
                                   PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
@@ -2248,7 +2217,7 @@ static void DetailsCommand(int id) {
     switch (id) {
         case IDM_D_END: DEndTask(); break;
         case IDM_D_TREE: DEndTree(); break;
-        case IDM_D_DUMP: DDump(); break;
+        case IDM_D_DUMP: DDump(DSel()); break;
         case IDM_D_OPENLOC: DOpenLocation(); break;
         case IDM_D_SEARCH: DSearchOnline(); break;
         case IDM_D_PROPS: DProperties(); break;
@@ -2267,6 +2236,9 @@ static void DShowContext(POINT screen) {
     for (int i = 0; i < 6; i++) AppendMenuW(pri, MF_STRING, IDM_D_PRI0 + i, kPrioName[i]);
     for (int i = 0; i < 6; i++) if (p->basePrio == kPrioBase[i]) CheckMenuRadioItem(pri, IDM_D_PRI0, IDM_D_PRI5, IDM_D_PRI0 + i, MF_BYCOMMAND);
     AppendMenuW(m, MF_POPUP | (real ? 0 : MF_GRAYED), (UINT_PTR)pri, L"Set priority");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IDM_X_AFFINITY, L"Set affinity");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IDM_X_WAIT, L"Analyze wait chain");
+    AppendMenuW(m, MF_STRING | (p->uac == 1 ? MF_CHECKED : 0) | (p->uac ? 0 : MF_GRAYED), IDM_X_UAC, L"UAC virtualization");
     AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IDM_D_DUMP, L"Create dump file");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     UINT f = p->path.empty() ? MF_GRAYED : 0;
@@ -2279,7 +2251,6 @@ static void DShowContext(POINT screen) {
     if (cmd) DoCommand(cmd);
 }
 
-// ---- notifications from the Details list ----
 static LRESULT OnNotifyDetails(NMHDR* nm) {
     switch (nm->code) {
         case NM_CUSTOMDRAW: return DetailsCustomDraw((NMLVCUSTOMDRAW*)nm);
@@ -2334,9 +2305,6 @@ static bool EndEnabled() {
     if (g_tab == 5) { Proc* p = DSel(); return p && p->pid != 0; }
     return g_selIdx >= 0 && g_selIdx < (int)g_rows.size() && g_rows[g_selIdx].kind != 0;
 }
-// =============================================================================
-//  SERVICES TAB
-// =============================================================================
 enum { SV_NAME, SV_PID, SV_DESC, SV_STATUS, SV_GROUP, SV_N };
 static const wchar_t* kSCols[SV_N] = {L"Name", L"PID", L"Description", L"Status", L"Group"};
 static const int kSColW[SV_N] = {240, 70, 380, 110, 200};
@@ -2349,12 +2317,11 @@ static int g_sSelIdx = -1; static bool g_sHasSel = false, g_sInRefresh = false, 
 static std::wstring g_sSelName;
 static SC_HANDLE g_scm = nullptr;
 static std::unordered_map<std::wstring, std::wstring> g_svcGroupCache;
-static DWORD g_svcTypeMask = SERVICE_WIN32 | 0x40 | 0x80;      // + per-user services (Windows 10)
+static DWORD g_svcTypeMask = SERVICE_WIN32 | 0x40 | 0x80;
 static const UINT WM_SVCERR = WM_APP + 3;
 
 static Svc* SSel() { return (g_sSelIdx >= 0 && g_sSelIdx < (int)g_svcs.size()) ? &g_svcs[g_sSelIdx] : nullptr; }
 
-// The "Group" column is the svchost group from the service's ImagePath ("... -k netsvcs").
 static std::wstring ServiceGroup(const std::wstring& name) {
     auto it = g_svcGroupCache.find(name);
     if (it != g_svcGroupCache.end()) return it->second;
@@ -2376,7 +2343,7 @@ static std::wstring ServiceGroup(const std::wstring& name) {
             RegCloseKey(k);
             break;
         }
-        size_t us = base.rfind(L'_');                        // per-user service instances: Name_1a2b3c
+        size_t us = base.rfind(L'_');
         if (us == std::wstring::npos) break;
         base = base.substr(0, us);
     }
@@ -2430,7 +2397,7 @@ static void ServicesSample() {
     g_svcs.clear(); g_svcs.reserve(count);
     for (DWORD i = 0; i < count; i++) {
         DWORD type = e[i].ServiceStatusProcess.dwServiceType;
-        if ((type & 0x40) && !(type & 0x80)) continue;                 // per-user service templates aren't shown
+        if ((type & 0x40) && !(type & 0x80)) continue;
         Svc s;
         s.name = e[i].lpServiceName; s.display = e[i].lpDisplayName ? e[i].lpDisplayName : L"";
         s.state = e[i].ServiceStatusProcess.dwCurrentState; s.pid = e[i].ServiceStatusProcess.dwProcessId;
@@ -2532,9 +2499,8 @@ static void CreateServicesList(HWND parent) {
     SetWindowSubclass(g_shdr, PlainHeaderProc, 3, (DWORD_PTR)&g_sHdrCfg);
 }
 
-// ---- actions ----
-struct SvcOp { std::wstring name; int op; };       // 0 start, 1 stop, 2 restart
-static void SvcOpThread(SvcOp o) {                 // runs off the UI thread: starting a slow service can take many seconds
+struct SvcOp { std::wstring name; int op; };
+static void SvcOpThread(SvcOp o) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     SC_HANDLE sv = scm ? OpenServiceW(scm, o.name.c_str(), SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS) : nullptr;
     DWORD code = 0;
@@ -2544,7 +2510,7 @@ static void SvcOpThread(SvcOp o) {                 // runs off the UI thread: st
             SERVICE_STATUS st;
             if (!ControlService(sv, SERVICE_CONTROL_STOP, &st)) code = GetLastError();
             if (!code && o.op == 2) {
-                for (int i = 0; i < 300; i++) {            // wait up to 30 s for it to stop
+                for (int i = 0; i < 300; i++) {
                     SERVICE_STATUS_PROCESS ssp; DWORD n = 0;
                     if (!QueryServiceStatusEx(sv, SC_STATUS_PROCESS_INFO, (BYTE*)&ssp, sizeof ssp, &n)) break;
                     if (ssp.dwCurrentState == SERVICE_STOPPED) break;
@@ -2574,7 +2540,7 @@ static void SvcGoToDetails() {
     SetTab(5);
     if (g_dSelIdx >= 0) ListView_EnsureVisible(g_dlist, g_dSelIdx, FALSE);
 }
-static void SvcFromDetails() {          // Details tab -> first service hosted by the selected process
+static void SvcFromDetails() {
     Proc* p = DSel();
     if (!p || !p->pid) return;
     DWORD pid = p->pid;
@@ -2661,17 +2627,11 @@ static LRESULT OnNotifyServices(NMHDR* nm) {
     return 0;
 }
 
-// =============================================================================
-//  STARTUP TAB
-//  Sources: HKCU/HKLM "Run" keys and the two Startup folders. Enable/disable writes the
-//  same "StartupApproved" flag the built-in Task Manager uses, so both stay in sync.
-// =============================================================================
 enum { ST_NAME, ST_PUB, ST_STATUS, ST_IMPACT, ST_N };
 static const wchar_t* kBCols[ST_N] = {L"Name", L"Publisher", L"Status", L"Startup impact"};
 static const int kBColW[ST_N] = {300, 260, 100, 140};
 static bool BRight(int) { return false; }
 
-// src: 0 = HKCU Run, 1 = HKLM Run, 2 = HKLM Run (32-bit), 3 = user Startup folder, 4 = common Startup folder
 struct Startup { std::wstring name, publisher, path, value; int src = 0, icon = -1, impact = 0; bool enabled = true; };
 static std::vector<Startup> g_start;
 static int g_bSortCol = ST_NAME; static bool g_bSortAsc = true;
@@ -2714,7 +2674,6 @@ static std::wstring VerString(const std::wstring& path, const wchar_t* key) {
     return L"";
 }
 
-// ---- enabled / disabled flag ----
 static HKEY ApprovedRoot(int src) { return (src == 0 || src == 3) ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE; }
 static std::wstring ApprovedKey(int src) {
     return std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\") +
@@ -2730,6 +2689,7 @@ static bool StartupIsEnabled(int src, const std::wstring& value) {
     return en;
 }
 static bool StartupSetEnabled(int src, const std::wstring& value, bool enable) {
+    if (src == 5) { DWORD st = enable ? 2 : 1; return RegSetKeyValueW(HKEY_CURRENT_USER, value.c_str(), L"State", REG_DWORD, &st, sizeof st) == ERROR_SUCCESS; }
     HKEY k;
     if (RegCreateKeyExW(ApprovedRoot(src), ApprovedKey(src).c_str(), 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr) != ERROR_SUCCESS)
         return false;
@@ -2741,7 +2701,6 @@ static bool StartupSetEnabled(int src, const std::wstring& value, bool enable) {
     return ok;
 }
 
-// ---- startup impact: read from Windows' own boot diagnostics log (needs admin rights) ----
 static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
     std::wstring sid;
     HANDLE tok = nullptr;
@@ -2755,7 +2714,7 @@ static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
     }
     if (sid.empty()) return;
     std::wstring dir, newest; FILETIME best = {0, 0};
-    for (const wchar_t* sys : {L"sysnative", L"system32"}) {         // sysnative: 32-bit build on 64-bit Windows
+    for (const wchar_t* sys : {L"sysnative", L"system32"}) {
         std::wstring d = g_sysDir + sys + L"\\wdi\\LogFiles\\StartupInfo\\";
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((d + sid + L"_StartupInfo*.xml").c_str(), &fd);
@@ -2791,14 +2750,13 @@ static void LoadImpact(std::unordered_map<std::wstring, int>& m) {
     for (size_t p = x.find(open); p != std::wstring::npos; p = x.find(open, p + 1)) {
         size_t a = p + open.size(), q = x.find(L'"', a), end = x.find(L"</Process>", a);
         if (q == std::wstring::npos) break;
-        unsigned long long disk = value(L"<DiskUsage", a, end), cpu = value(L"<CpuUsage", a, end);   // bytes, microseconds
+        unsigned long long disk = value(L"<DiskUsage", a, end), cpu = value(L"<CpuUsage", a, end);
         int impact = (cpu > 1000000 || disk > 3 * 1048576) ? 4 : (cpu >= 300000 || disk >= 300 * 1024) ? 3 : 2;
         int& slot = m[Lower(x.substr(a, q - a))];
         slot = std::max(slot, impact);
     }
 }
 
-// ---- collecting entries ----
 static void AddStartup(int src, const std::wstring& value, const std::wstring& path, const std::wstring& fallbackName) {
     Startup s;
     s.src = src; s.value = value; s.path = path;
@@ -2839,6 +2797,47 @@ static std::wstring ResolveShortcut(const std::wstring& lnk) {
     sl->Release();
     return r;
 }
+static const wchar_t* kAppModel = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\";
+static std::vector<std::wstring> SubKeys(const std::wstring& path) {
+    std::vector<std::wstring> v; HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_ENUMERATE_SUB_KEYS, &k) != ERROR_SUCCESS) return v;
+    for (DWORD i = 0;; i++) {
+        wchar_t n[256]; DWORD len = 256;
+        if (RegEnumKeyExW(k, i, n, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        v.push_back(n);
+    }
+    RegCloseKey(k);
+    return v;
+}
+static std::wstring PackageString(const std::wstring& key, const wchar_t* name) {
+    wchar_t b[1024] = L""; DWORD sz = sizeof b;
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ, nullptr, b, &sz) != ERROR_SUCCESS) return L"";
+    wchar_t r[512] = L"";
+    if (b[0] == L'@') return SUCCEEDED(SHLoadIndirectString(b, r, 512, nullptr)) ? r : L"";
+    return wcsncmp(b, L"ms-resource:", 12) ? b : L"";
+}
+static void EnumStoreStartup() {
+    std::wstring data = std::wstring(kAppModel) + L"SystemAppData", repo = std::wstring(kAppModel) + L"Repository\\Packages";
+    std::vector<std::wstring> packages = SubKeys(repo);
+    for (const std::wstring& family : SubKeys(data)) {
+        for (const std::wstring& task : SubKeys(data + L"\\" + family)) {
+            std::wstring key = data + L"\\" + family + L"\\" + task;
+            DWORD state = 0, sz = sizeof state;
+            if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"State", RRF_RT_REG_DWORD, nullptr, &state, &sz) != ERROR_SUCCESS) continue;
+            Startup s; s.src = 5; s.value = key; s.enabled = state == 2 || state == 4;
+            size_t us = family.rfind(L'_');
+            std::wstring base = family.substr(0, us), id = us == std::wstring::npos ? L"" : family.substr(us + 1);
+            for (const std::wstring& full : packages) {
+                if (full.rfind(base + L"_", 0) != 0 || full.size() < id.size() || full.compare(full.size() - id.size(), id.size(), id)) continue;
+                s.name = PackageString(repo + L"\\" + full, L"DisplayName");
+                s.publisher = PackageString(repo + L"\\" + full, L"PublisherDisplayName");
+                if (!s.name.empty()) break;
+            }
+            if (s.name.empty()) s.name = base;
+            g_start.push_back(std::move(s));
+        }
+    }
+}
 static void EnumStartupFolder(int src, int csidl) {
     wchar_t dir[MAX_PATH];
     if (FAILED(SHGetFolderPathW(nullptr, csidl, nullptr, 0, dir))) return;
@@ -2874,7 +2873,6 @@ static bool BLess(const Startup& a, const Startup& b) {
     if (c) return c < 0;
     return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
 }
-// sort and redraw, keeping the selected entry selected
 static void StartupApply(int src, const std::wstring& value) {
     std::sort(g_start.begin(), g_start.end(), BLess);
     g_bInRefresh = true;
@@ -2889,16 +2887,16 @@ static void StartupApply(int src, const std::wstring& value) {
     if (g_bhdr) InvalidateRect(g_bhdr, nullptr, FALSE);
     InvalidateRect(g_main, nullptr, FALSE);
 }
-// (re)read everything: only when the tab is opened or refreshed, so it costs nothing otherwise
 static void StartupEnter() {
     int src = -1; std::wstring value;
     if (Startup* s = BSel()) { src = s->src; value = s->value; }
     g_start.clear();
     EnumRunKey(0, HKEY_CURRENT_USER, KEY_WOW64_64KEY);
     EnumRunKey(1, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
-    if (NativeArch() != 1) EnumRunKey(2, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);   // 64-bit Windows only
+    if (NativeArch() != 1) EnumRunKey(2, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);
     EnumStartupFolder(3, CSIDL_STARTUP);
     EnumStartupFolder(4, CSIDL_COMMON_STARTUP);
+    EnumStoreStartup();
     std::unordered_map<std::wstring, int> impact;
     LoadImpact(impact);
     for (auto& s : g_start) { auto it = impact.find(Lower(s.path)); if (it != impact.end()) s.impact = it->second; }
@@ -2972,7 +2970,6 @@ static void CreateStartupList(HWND parent) {
     SetWindowSubclass(g_bhdr, PlainHeaderProc, 4, (DWORD_PTR)&g_bHdrCfg);
 }
 
-// ---- actions ----
 static void StartupToggle() {
     Startup* s = BSel();
     if (!s) return;
@@ -3055,15 +3052,12 @@ static LRESULT OnNotifyStartup(NMHDR* nm) {
     return 0;
 }
 
-// =============================================================================
-//  APP HISTORY TAB
-// =============================================================================
 enum { AH_NAME, AH_CPU, AH_NET, AH_METERED, AH_N };
 static const wchar_t* kACols[AH_N] = {L"Name", L"CPU time", L"Network", L"Metered network"};
 static const int kAColW[AH_N] = {340, 130, 130, 170};
 static bool ARight(int c) { return c != AH_NAME; }
 
-static std::vector<std::pair<std::wstring, AppUse*>> g_arows;      // key + entry
+static std::vector<std::pair<std::wstring, AppUse*>> g_arows;
 static int g_aSortCol = AH_CPU; static bool g_aSortAsc = false;
 static int g_aSelIdx = -1; static bool g_aInRefresh = false, g_aCurSel = false;
 static std::wstring g_aSelKey;
@@ -3131,7 +3125,7 @@ static void DrawACell(NMLVCUSTOMDRAW* cd) {
     RECT tr = rc;
     if (ARight(col)) { tr.right -= S(10); Txt(dc, buf, tr, DT_VCENTER | DT_RIGHT, fg, g_font); return; }
     tr.left += S(8);
-    if (u.icon == -2) {                                  // looked up once, when first drawn
+    if (u.icon == -2) {
         SHFILEINFOW sfi{};
         u.icon = (!u.path.empty() && SHGetFileInfoW(u.path.c_str(), 0, &sfi, sizeof sfi, SHGFI_SYSICONINDEX | SHGFI_SMALLICON)) ? sfi.iIcon : -1;
     }
@@ -3257,11 +3251,325 @@ static LRESULT OnNotifyHistory(NMHDR* nm) {
     return 0;
 }
 
+static const wchar_t* kRegKey = L"Software\\TaskMgrDark";
+
+static DWORD RegRead(const wchar_t* name, DWORD def) {
+    DWORD v = 0, sz = sizeof v;
+    return RegGetValueW(HKEY_CURRENT_USER, kRegKey, name, RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS ? v : def;
+}
+static void RegWrite(const wchar_t* name, DWORD v) { RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, name, REG_DWORD, &v, sizeof v); }
+
+static void SaveSettings() {
+    RECT r; GetWindowRect(g_main, &r);
+    if (IsIconic(g_main) || IsZoomed(g_main) || !IsWindowVisible(g_main)) { WINDOWPLACEMENT wp{sizeof wp}; GetWindowPlacement(g_main, &wp); r = wp.rcNormalPosition; }
+    if (g_summary) r = g_savedRc;
+    if (g_simple) { RegWrite(L"SmallW", r.right - r.left); RegWrite(L"SmallH", r.bottom - r.top); r = g_fullRc; }
+    RegWrite(L"X", (DWORD)r.left); RegWrite(L"Y", (DWORD)r.top); RegWrite(L"W", r.right - r.left); RegWrite(L"H", r.bottom - r.top);
+    RegWrite(L"Tab", g_tab); RegWrite(L"Simple", g_simple); RegWrite(L"Topmost", g_topmost); RegWrite(L"Group", g_groupPref);
+    RegWrite(L"Speed", g_speedCmd - IDM_SPEED_HIGH); RegWrite(L"MinOnUse", g_minOnUse); RegWrite(L"HideMin", g_hideMin);
+    HWND lists[] = {g_list, g_dlist, g_slist, g_blist, g_alist};
+    for (int i = 0; i < 5; i++) {
+        DWORD mask = 0; int n = Header_GetItemCount(ListView_GetHeader(lists[i]));
+        for (int c = 1; c < n && c < 32; c++) if (ListView_GetColumnWidth(lists[i], c) == 0) mask |= 1u << c;
+        wchar_t nm[16]; swprintf(nm, 16, L"Hidden%d", i); RegWrite(nm, mask);
+    }
+}
+static void LoadSettings() {
+    HWND lists[] = {g_list, g_dlist, g_slist, g_blist, g_alist};
+    for (int i = 0; i < 5; i++) {
+        wchar_t nm[16]; swprintf(nm, 16, L"Hidden%d", i); DWORD mask = RegRead(nm, 0);
+        for (int c = 1; c < 32; c++) if (mask & (1u << c)) ListView_SetColumnWidth(lists[i], c, 0);
+    }
+    g_minOnUse = RegRead(L"MinOnUse", 0) != 0; g_hideMin = RegRead(L"HideMin", 0) != 0;
+    g_groupPref = g_groupByType = RegRead(L"Group", 1) != 0;
+    DWORD sp = RegRead(L"Speed", 1); if (sp <= 3) SetSpeed(IDM_SPEED_HIGH + (int)sp);
+    if (RegRead(L"Topmost", 0)) DoCommand(IDM_TOP);
+    int w = (int)RegRead(L"W", 0), h = (int)RegRead(L"H", 0);
+    if (w > 100 && h > 100) MoveFit((int)RegRead(L"X", 0), (int)RegRead(L"Y", 0), w, h);
+    DWORD t = RegRead(L"Tab", 0); if (t > 0 && t < 7) SetTab((int)t);
+    int sw = (int)RegRead(L"SmallW", 0), sh = (int)RegRead(L"SmallH", 0);
+    if (sw > 100 && sh > 100) g_smallRc = {0, 0, sw, sh};
+    if (RegRead(L"Simple", 0)) SetSimple(true);
+}
+
+static void ColumnMenu(HWND hdr) {
+    HWND lv = GetParent(hdr);
+    int n = Header_GetItemCount(hdr);
+    HMENU m = CreatePopupMenu();
+    for (int i = 1; i < n; i++) {
+        wchar_t t[64] = L""; LVCOLUMNW c{}; c.mask = LVCF_TEXT; c.pszText = t; c.cchTextMax = 64;
+        ListView_GetColumn(lv, i, &c);
+        AppendMenuW(m, MF_STRING | (ListView_GetColumnWidth(lv, i) > 0 ? MF_CHECKED : 0), i, t);
+    }
+    POINT p; GetCursorPos(&p);
+    int i = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, g_main, nullptr);
+    DestroyMenu(m);
+    if (i > 0) {
+        ListView_SetColumnWidth(lv, i, ListView_GetColumnWidth(lv, i) > 0 ? 0 : S(100));
+        InvalidateRect(lv, nullptr, FALSE); InvalidateRect(hdr, nullptr, FALSE);
+    }
+}
+
+static int g_popResult = 0;
+static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static HBRUSH br = CreateSolidBrush(C_CHROME);
+    switch (m) {
+        case WM_COMMAND: if (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL) g_popResult = LOWORD(w); return 0;
+        case WM_CLOSE: g_popResult = IDCANCEL; return 0;
+        case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_CTLCOLORBTN:
+            SetTextColor((HDC)w, C_TEXT); SetBkColor((HDC)w, C_CHROME); return (LRESULT)br;
+        case WM_ERASEBKGND: { RECT r; GetClientRect(h, &r); FillRect((HDC)w, &r, br); return 1; }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static HWND PopupControl(HWND p, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), p, (HMENU)(INT_PTR)id, g_inst, nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+    return c;
+}
+static HWND OpenPopup(const wchar_t* title, int cw, int ch) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{sizeof wc}; wc.lpfnWndProc = PopupProc; wc.hInstance = g_inst; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"TaskMgrDarkPopup"; RegisterClassExW(&wc); reg = true;
+    }
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = {0, 0, S(cw), S(ch)}; AdjustWindowRectExForDpi(&r, style, FALSE, 0, (UINT)g_dpi);
+    RECT o; GetWindowRect(g_main, &o);
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME | (g_topmost ? WS_EX_TOPMOST : 0), L"TaskMgrDarkPopup", title, style,
+                             o.left + S(40), o.top + S(40), r.right - r.left, r.bottom - r.top, g_main, nullptr, g_inst, nullptr);
+    DarkWindow(h);
+    return h;
+}
+static void PopupButtons(HWND h, int cw, int y) {
+    SetWindowTheme(PopupControl(h, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, cw - 190, y, 85, 28, IDOK), L"DarkMode_Explorer", nullptr);
+    SetWindowTheme(PopupControl(h, L"BUTTON", L"Cancel", WS_TABSTOP, cw - 95, y, 85, 28, IDCANCEL), L"DarkMode_Explorer", nullptr);
+}
+static bool RunPopup(HWND h) {
+    g_popResult = 0;
+    EnableWindow(g_main, FALSE);
+    ShowWindow(h, SW_SHOW);
+    MSG msg;
+    while (!g_popResult && GetMessageW(&msg, nullptr, 0, 0) > 0)
+        if (!IsDialogMessageW(h, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    EnableWindow(g_main, TRUE);
+    SetForegroundWindow(g_main);
+    return g_popResult == IDOK;
+}
+
+static void DAffinity() {
+    Proc* p = DSel();
+    if (!p || !p->pid) return;
+    const DWORD pid = p->pid; const LONGLONG created = p->create; const std::wstring image = p->image;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
+    DWORD_PTR pm = 0, sm = 0;
+    if (!h || !GetProcessAffinityMask(h, &pm, &sm) || !sm) {
+        if (h) CloseHandle(h);
+        MessageBoxW(g_main, L"Unable to access or set process affinity.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
+        return;
+    }
+    std::vector<int> cpus;
+    for (int i = 0; i < (int)(sizeof(DWORD_PTR) * 8); i++) if (sm & ((DWORD_PTR)1 << i)) cpus.push_back(i);
+    int rows = ((int)cpus.size() + 3) / 4, cw = 340, y = 44 + rows * 24;
+    HWND d = OpenPopup(L"Processor affinity", cw, y + 40);
+    PopupControl(d, L"STATIC", (L"Which processors are allowed to run \"" + image + L"\"?").c_str(), SS_LEFTNOWORDWRAP, 10, 12, cw - 20, 20, 0);
+    std::vector<HWND> boxes;
+    for (int i = 0; i < (int)cpus.size(); i++) {
+        wchar_t t[16]; swprintf(t, 16, L"CPU %d", cpus[i]);
+        HWND b = PopupControl(d, L"BUTTON", t, WS_TABSTOP | BS_AUTOCHECKBOX, 10 + (i % 4) * 82, 40 + (i / 4) * 24, 78, 22, 100 + i);
+        SetWindowTheme(b, L"", L"");
+        if (pm & ((DWORD_PTR)1 << cpus[i])) SendMessageW(b, BM_SETCHECK, BST_CHECKED, 0);
+        boxes.push_back(b);
+    }
+    PopupButtons(d, cw, y + 4);
+    bool ok = RunPopup(d);
+    DWORD_PTR nm = 0;
+    for (int i = 0; i < (int)cpus.size(); i++) if (SendMessageW(boxes[i], BM_GETCHECK, 0, 0) == BST_CHECKED) nm |= (DWORD_PTR)1 << cpus[i];
+    DestroyWindow(d);
+    if (ok && SameProc(pid, created)) {
+        if (!nm) MessageBoxW(g_main, L"The process must have affinity with at least one processor.", L"Task Manager", MB_OK | MB_ICONERROR);
+        else if (!SetProcessAffinityMask(h, nm)) MessageBoxW(g_main, L"Unable to set process affinity.", L"Task Manager", MB_OK | MB_ICONERROR);
+    }
+    CloseHandle(h);
+}
+
+static void DVirtualization() {
+    Proc* p = DSel();
+    if (!p || !p->pid || p->uac == 0) return;
+    const DWORD pid = p->pid; const LONGLONG created = p->create;
+    DWORD enable = p->uac == 1 ? 0 : 1;
+    if (MessageBoxW(g_main, L"Do you want to change virtualization for this process?\n\nChanging virtualization may lead to undesired results including loss of data.",
+                    L"Task Manager", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES || !SameProc(pid, created)) return;
+    bool ok = false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), tok = nullptr;
+    if (h && OpenProcessToken(h, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &tok))
+        ok = SetTokenInformation(tok, (TOKEN_INFORMATION_CLASS)24, &enable, sizeof enable) != 0;
+    if (tok) CloseHandle(tok);
+    if (h) CloseHandle(h);
+    if (ok) g_procs[pid]->uac = enable ? 1 : 2;
+    else MessageBoxW(g_main, L"Unable to change virtualization.\n\nAccess is denied.", L"Task Manager", MB_OK | MB_ICONERROR);
+    DetailsTick();
+}
+
+static void DWaitChain() {
+    Proc* p = DSel();
+    if (!p || !p->pid) return;
+    const DWORD pid = p->pid; const std::wstring image = p->image;
+    HWCT wct = OpenThreadWaitChainSession(0, nullptr);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    std::wstring out;
+    int lines = 0; bool deadlock = false;
+    if (wct && snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{sizeof te};
+        for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != pid) continue;
+            WAITCHAIN_NODE_INFO nodes[WCT_MAX_NODE_COUNT]; DWORD count = WCT_MAX_NODE_COUNT; BOOL cycle = FALSE;
+            if (!GetThreadWaitChain(wct, 0, WCT_OUT_OF_PROC_FLAG | WCT_OUT_OF_PROC_COM_FLAG | WCT_OUT_OF_PROC_CS_FLAG, te.th32ThreadID, &count, nodes, &cycle)) continue;
+            count = std::min<DWORD>(count, WCT_MAX_NODE_COUNT);
+            for (DWORD i = count; i-- > 1;) {
+                if (nodes[i].ObjectType != WctThreadType || nodes[i].ThreadObject.ThreadId == te.th32ThreadID) continue;
+                auto it = g_procs.find(nodes[i].ThreadObject.ProcessId);
+                if (lines++ < 20)
+                    out += L"Thread " + std::to_wstring(te.th32ThreadID) + L" is waiting on thread " + std::to_wstring(nodes[i].ThreadObject.ThreadId) +
+                           L" of " + (it != g_procs.end() ? it->second->image : std::to_wstring(nodes[i].ThreadObject.ProcessId)) + L"\n";
+                break;
+            }
+            deadlock |= cycle != FALSE;
+        }
+    }
+    bool ok = wct && snap != INVALID_HANDLE_VALUE;
+    if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+    if (wct) CloseThreadWaitChainSession(wct);
+    if (!ok) out = L"Unable to analyze the wait chain.";
+    else if (out.empty()) out = image + L" is running normally.";
+    if (deadlock) out = L"A deadlock was detected.\n\n" + out;
+    MessageBoxW(g_main, out.c_str(), (L"Analyze wait chain - " + image).c_str(), MB_OK | (deadlock ? MB_ICONWARNING : MB_ICONINFORMATION));
+}
+
+static void SendUserMessage() {
+    if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || g_rows[g_selIdx].kind != 4) return;
+    DWORD id = (DWORD)g_rows[g_selIdx].aux;
+    HWND d = OpenPopup(L"Send message", 360, 232);
+    PopupControl(d, L"STATIC", L"Message title:", 0, 10, 10, 340, 18, 0);
+    HWND t = PopupControl(d, L"EDIT", L"Message from Task Manager", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 10, 30, 340, 24, 101);
+    PopupControl(d, L"STATIC", L"Message:", 0, 10, 62, 340, 18, 0);
+    HWND e = PopupControl(d, L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN, 10, 82, 340, 104, 102);
+    PopupButtons(d, 360, 196);
+    SetFocus(e);
+    bool ok = RunPopup(d);
+    wchar_t title[128] = L"", text[1024] = L"";
+    GetWindowTextW(t, title, 128); GetWindowTextW(e, text, 1024);
+    DestroyWindow(d);
+    DWORD resp = 0;
+    if (ok && !WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, id, title, (DWORD)wcslen(title) * 2, text, (DWORD)wcslen(text) * 2, MB_OK, 0, &resp, FALSE))
+        MessageBoxW(g_main, L"Unable to send the message.", L"Task Manager", MB_OK | MB_ICONERROR);
+}
+
+static void GoToDetails() {
+    if (g_selIdx < 0 || g_selIdx >= (int)g_rows.size() || !g_rows[g_selIdx].p) return;
+    Proc* p = g_rows[g_selIdx].p;
+    g_dHasSel = true; g_dSelPid = p->pid; g_dSelCreate = p->create;
+    SetTab(5);
+    if (g_dSelIdx >= 0) ListView_EnsureVisible(g_dlist, g_dSelIdx, FALSE);
+}
+
+static UINT g_taskbarMsg = 0;
+static HICON g_trayHicon = nullptr;
+static bool g_trayAdded = false;
+
+static HICON MakeMeterIcon(int pct) {
+    int n = std::max(16, GetSystemMetrics(SM_CXSMICON));
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = n; bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    DWORD* px = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, (void**)&px, nullptr, 0);
+    if (!color) return nullptr;
+    int fill = ((n - 2) * pct + 50) / 100;
+    if (pct > 0 && fill < 1) fill = 1;
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) {
+            bool edge = x == 0 || y == 0 || x == n - 1 || y == n - 1;
+            px[y * n + x] = edge ? 0xFF8FDC8F : y >= n - 1 - fill ? 0xFF35D035 : 0xFF0C200C;
+        }
+    std::vector<BYTE> zero((size_t)((n + 15) / 16) * 2 * n, 0);
+    HBITMAP mask = CreateBitmap(n, n, 1, 1, zero.data());
+    ICONINFO ii{};
+    ii.fIcon = TRUE; ii.hbmMask = mask; ii.hbmColor = color;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(mask); DeleteObject(color);
+    return icon;
+}
+static void TrayUpdate(bool readd) {
+    static ULONGLONG prevIdle = 0, prevTotal = 0;
+    static int lastCpu = 0;
+    static std::wstring lastTip;
+    FILETIME fi, fk, fu;
+    int cpu = lastCpu;
+    if (GetSystemTimes(&fi, &fk, &fu)) {
+        ULONGLONG idle = FT(fi), total = FT(fk) + FT(fu);
+        if (!prevTotal) { prevIdle = idle; prevTotal = total; }
+        else if (total > prevTotal) {
+            cpu = (int)(100.0 * (1.0 - (double)(idle - prevIdle) / (double)(total - prevTotal)) + 0.5);
+            cpu = std::max(0, std::min(100, cpu));
+            prevIdle = idle; prevTotal = total;
+        }
+    }
+    MEMORYSTATUSEX ms{sizeof ms};
+    GlobalMemoryStatusEx(&ms);
+    wchar_t tip[128];
+    if (IsIconic(g_main) || !IsWindowVisible(g_main))
+        swprintf(tip, 128, L"CPU: %d%%\nMemory: %lu%%", cpu, ms.dwMemoryLoad);
+    else
+        swprintf(tip, 128, L"CPU: %d%%\nMemory: %lu%%\nDisk: %d%%\nNetwork: %d%%", cpu, ms.dwMemoryLoad,
+                 (int)(g_diskPct + 0.5), (int)(g_netPct + 0.5));
+    if (!readd && g_trayAdded && cpu == lastCpu && lastTip == tip) return;
+    HICON icon = MakeMeterIcon(cpu);
+    if (!icon) return;
+    NOTIFYICONDATAW n{};
+    n.cbSize = sizeof n; n.hWnd = g_main; n.uID = 1;
+    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; n.uCallbackMessage = WM_APP + 4; n.hIcon = icon;
+    lstrcpynW(n.szTip, tip, 128);
+    if (readd || !g_trayAdded || !Shell_NotifyIconW(NIM_MODIFY, &n)) g_trayAdded = Shell_NotifyIconW(NIM_ADD, &n) != 0;
+    if (g_trayHicon) DestroyIcon(g_trayHicon);
+    g_trayHicon = icon; lastCpu = cpu; lastTip = tip;
+}
+static void TrayRemove() {
+    if (g_trayAdded) {
+        NOTIFYICONDATAW n{};
+        n.cbSize = sizeof n; n.hWnd = g_main; n.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &n);
+        g_trayAdded = false;
+    }
+    if (g_trayHicon) { DestroyIcon(g_trayHicon); g_trayHicon = nullptr; }
+}
+static void ShowFromTray() {
+    ShowWindow(g_main, SW_SHOW);
+    if (IsIconic(g_main)) ShowWindow(g_main, SW_RESTORE);
+    SetForegroundWindow(g_main);
+}
+static void TrayMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"Restore");
+    AppendMenuW(m, MF_STRING | (g_topmost ? MF_CHECKED : 0), IDM_TOP, L"Always on top");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
+    POINT p; GetCursorPos(&p);
+    SetForegroundWindow(g_main);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN, p.x, p.y, 0, g_main, nullptr);
+    PostMessageW(g_main, WM_NULL, 0, 0);
+    DestroyMenu(m);
+    if (cmd == 1) ShowFromTray();
+    else if (cmd) DoCommand(cmd);
+}
+
 static RECT BtnRect(int which) {
     RECT c; GetClientRect(g_main, &c);
     int h = S(28), y = c.bottom - g_bottomH + (g_bottomH - h) / 2;
+    int rw = (g_tab == 1 && !g_simple) ? S(140) : S(96);
     if (which == 0) return RECT{S(14), y, S(14) + S(120), y + h};
-    return RECT{c.right - S(14) - S(96), y, c.right - S(14), y + h};
+    return RECT{c.right - S(14) - rw, y, c.right - S(14), y + h};
 }
 static void DrawButton(HDC dc, RECT r, const wchar_t* text, bool enabled, bool hot, bool down, int chev) {
     COLORREF bg = !enabled ? RGB(42, 42, 42) : down ? RGB(46, 46, 46) : hot ? RGB(76, 76, 76) : RGB(58, 58, 58);
@@ -3282,9 +3590,6 @@ static void DrawButton(HDC dc, RECT r, const wchar_t* text, bool enabled, bool h
         Txt(dc, text, tr, DT_VCENTER | DT_LEFT, fg, g_font);
     } else Txt(dc, text, tr, DT_VCENTER | DT_CENTER, fg, g_font);
 }
-// =============================================================================
-//  PERFORMANCE TAB - drawing
-// =============================================================================
 static void DoCommand(int id);
 
 static COLORREF Blend(COLORREF a, COLORREF b, float t) {
@@ -3296,13 +3601,13 @@ static const COLORREF G_BG = RGB(20, 20, 20), G_GRID = RGB(40, 40, 40);
 
 struct Series { const Hist* h; COLORREF line, fill; bool dashed, doFill; };
 
-static int VisSamples() { return std::max(10, 60000 / (int)g_interval); }      // 60 seconds of samples
+static int VisSamples() { return std::max(10, 60000 / (int)g_interval); }
 static float HistMax(const Hist& h) {
     float m = 0; int n = std::min(h.cnt, VisSamples());
     for (int i = 0; i < n; i++) m = std::max(m, h.at(i));
     return m;
 }
-static float NiceMax(float v, float minv) {            // 1/2/5 x 10^n ceiling, like the real graphs' auto-scale
+static float NiceMax(float v, float minv) {
     if (v < minv) v = minv;
     float p = std::pow(10.f, std::floor(std::log10(v)));
     float m = v / p;
@@ -3355,7 +3660,6 @@ static void DrawGraph(HDC dc, const RECT& r, const Series* ser, int ns, float vm
     Frame(dc, r, frame);
 }
 
-// ---- number formatting ----
 static void FmtBytes(double b, wchar_t* o, int n) {
     if (b >= 1073741824.0) swprintf(o, n, L"%.1f GB", b / 1073741824.0);
     else if (b >= 1048576.0) swprintf(o, n, L"%.0f MB", b / 1048576.0);
@@ -3371,7 +3675,6 @@ static void FmtByteRate(double bps, wchar_t* o, int n) {
     else swprintf(o, n, L"%.0f KB/s", bps / 1024.0);
 }
 
-// ---- layout helpers ----
 struct Pane { int x, xr, y, bottom; };
 static void PTitle(HDC dc, const Pane& p, int& y, const wchar_t* title, const wchar_t* right) {
     RECT t = {p.x, y, p.x + S(220), y + S(34)};
@@ -3407,7 +3710,6 @@ static void PRow(HDC dc, int x, int xr, int y, const wchar_t* label, const wchar
 }
 static int ListX(const Pane& p) { return std::max(p.x + S(390), p.xr - S(280)); }
 
-// ---- panels ----
 static void PaintCpu(HDC dc, const Pane& p) {
     int y = p.y; wchar_t b[96];
     PTitle(dc, p, y, L"CPU", g_cpu.name.c_str());
@@ -3557,7 +3859,7 @@ static void PaintGpu(HDC dc, const Pane& p) {
         swprintf(b, 96, L"%d%%", (int)(g_gNow[slot[i]] + 0.5));
         Txt(dc, b, lab, DT_RIGHT | DT_VCENTER, C_DIM, g_font);
         RECT gr = {x, ly + S(20), x + colw, ly + S(20) + eh};
-        Series s = {&g_gEng[slot[i]], P_GPU, Blend(G_BG, P_GPU, 0.30f), false, true};   // blue 3D / engine lines
+        Series s = {&g_gEng[slot[i]], P_GPU, Blend(G_BG, P_GPU, 0.30f), false, true};
         DrawGraph(dc, gr, &s, 1, 100.f, P_GPU, true);
     }
     y += 2 * (eh + S(24)) + S(2);
@@ -3591,7 +3893,6 @@ static void PaintGpu(HDC dc, const Pane& p) {
     }
 }
 
-// ---- sidebar ----
 static int SideW() {
     if (!g_summary) return S(240);
     RECT c; GetClientRect(g_main, &c); return c.right;
@@ -3656,7 +3957,7 @@ static void PaintPerf(HDC dc, const RECT& c) {
         RECT t3 = {S(98), ir.top + S(44), sw - S(6), ir.top + S(62)};
         Txt(dc, v.s2, t3, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS, C_DIM, g_font);
     }
-    if (g_summary) return;                          // summary view = the sidebar only
+    if (g_summary) return;
     Pane p = {sw + S(20), c.right - S(20), c.top + S(10), c.bottom - S(8)};
     switch (g_perfKind) {
         case 0: PaintCpu(dc, p); break;
@@ -3669,7 +3970,7 @@ static void PaintPerf(HDC dc, const RECT& c) {
 static bool PerfClick(POINT pt) {
     int top = g_menuH + g_tabH, ih = SideItemH();
     RECT c; GetClientRect(g_main, &c);
-    if (pt.x < 0 || pt.x >= SideW() || pt.y < top || pt.y >= c.bottom - g_bottomH) return false;   // leave the bottom bar's buttons alone
+    if (pt.x < 0 || pt.x >= SideW() || pt.y < top || pt.y >= c.bottom - g_bottomH) return false;
     int i = (pt.y - top) / ih;
     if (i < 0 || i >= (int)g_side.size()) return true;
     g_perfKind = g_side[i].kind; g_perfIdx = g_side[i].idx;
@@ -3746,7 +4047,8 @@ static void PaintMain(HDC dc, const RECT& paint) {
                 Startup* su = BSel();
                 DrawButton(m.dc, BtnRect(1), su && !su->enabled ? L"Enable" : L"Disable", su != nullptr, su && g_hotBtn == 1, su && g_downBtn == 1, -1);
             }
-            else if (g_tab != 1) {
+            else if (g_tab == 1) DrawButton(m.dc, BtnRect(1), L"Resource Monitor", true, g_hotBtn == 1, g_downBtn == 1, -1);
+            else {
                 bool en = EndEnabled();
                 const wchar_t* label = (g_tab == 4 && (!en || g_rows[g_selIdx].kind == 4)) ? L"Disconnect" : L"End task";
                 DrawButton(m.dc, BtnRect(1), label, en, en && g_hotBtn == 1, en && g_downBtn == 1, -1);
@@ -3781,7 +4083,6 @@ static void PaintMain(HDC dc, const RECT& paint) {
     }
 }
 
-// --------------------------------------------------------------- commands ----
 static void ToggleRow(int idx) {
     if (idx < 0 || idx >= (int)g_rows.size()) return;
     const Row& r = g_rows[idx];
@@ -3831,7 +4132,7 @@ static void EndSelectedTask() {
         }
         if (posted) return;
     }
-    std::vector<std::pair<DWORD, LONGLONG>> ids;                 // copy now: rows can change while the dialog is open
+    std::vector<std::pair<DWORD, LONGLONG>> ids;
     for (Proc* t : targets) ids.push_back({t->pid, t->create});
     if (r.p->isWin && r.kind != 1) {
         if (MessageBoxW(g_main, L"Ending a Windows process can make the system unstable or shut it down immediately, "
@@ -3863,6 +4164,14 @@ static void DoCommand(int id) {
             g_topmost = !g_topmost;
             SetWindowPos(g_main, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             break;
+        case IDM_X_AFFINITY: DAffinity(); break;
+        case IDM_X_UAC: DVirtualization(); break;
+        case IDM_X_WAIT: DWaitChain(); break;
+        case IDM_X_SENDMSG: SendUserMessage(); break;
+        case IDM_X_DETAILS: GoToDetails(); break;
+        case IDM_X_DUMP: if (g_selIdx >= 0 && g_selIdx < (int)g_rows.size()) DDump(g_rows[g_selIdx].p); break;
+        case IDM_X_MINUSE: g_minOnUse = !g_minOnUse; break;
+        case IDM_X_HIDEMIN: g_hideMin = !g_hideMin; break;
         case IDM_REFRESH: Refresh(); if (g_tab == 3) StartupEnter(); break;
         case IDM_SPEED_HIGH: case IDM_SPEED_NORMAL: case IDM_SPEED_LOW: case IDM_SPEED_PAUSED: SetSpeed(id); break;
         case IDM_EXPANDALL: g_expandAllPending = true; for (auto& g : g_groupCollapsed) g = false; Rebuild(); break;
@@ -3906,6 +4215,8 @@ static void ShowMenuBar(int i) {
         AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
     } else if (i == 1) {
         AppendMenuW(m, MF_STRING | (g_topmost ? MF_CHECKED : 0), IDM_TOP, L"Always on top");
+        AppendMenuW(m, MF_STRING | (g_minOnUse ? MF_CHECKED : 0), IDM_X_MINUSE, L"Minimize on use");
+        AppendMenuW(m, MF_STRING | (g_hideMin ? MF_CHECKED : 0), IDM_X_HIDEMIN, L"Hide when minimized");
     } else {
         AppendMenuW(m, MF_STRING, IDM_REFRESH, L"Refresh now\tF5");
         HMENU sub = CreatePopupMenu();
@@ -3937,10 +4248,13 @@ static void ShowContextMenu(POINT screen) {
     if (r.kind == 4) {
         AppendMenuW(m, MF_STRING, IDM_U_DISCONNECT, L"Disconnect");
         AppendMenuW(m, MF_STRING, IDM_U_SIGNOFF, L"Sign off");
+        AppendMenuW(m, MF_STRING, IDM_X_SENDMSG, L"Send message");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, IDM_U_MANAGE, L"Manage user accounts");
     } else if (r.kind != 0) {
         AppendMenuW(m, MF_STRING, IDM_ENDTASK, L"End task");
+        AppendMenuW(m, MF_STRING, IDM_X_DUMP, L"Create dump file");
+        AppendMenuW(m, MF_STRING, IDM_X_DETAILS, L"Go to details");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         UINT f = r.p->path.empty() ? MF_GRAYED : 0;
         AppendMenuW(m, MF_STRING | f, IDM_OPENLOC, L"Open file location");
@@ -3952,7 +4266,6 @@ static void ShowContextMenu(POINT screen) {
     if (cmd) DoCommand(cmd);
 }
 
-// -------------------------------------------------------------- notifications ----
 static LRESULT OnNotify(NMHDR* nm) {
     if (nm->hwndFrom != g_list) return 0;
     switch (nm->code) {
@@ -4022,18 +4335,19 @@ static LRESULT OnNotify(NMHDR* nm) {
     return 0;
 }
 
-// ------------------------------------------------------------- main window ----
 static int HitMenu(POINT p) { for (int i = 0; i < 3; i++) if (PtInRect(&g_menuRc[i], p)) return i; return -1; }
 static int HitTab(POINT p)  { for (int i = 0; i < 7; i++) if (PtInRect(&g_tabRc[i], p)) return i; return -1; }
 static int HitBtn(POINT p) {
     RECT a = BtnRect(0), b = BtnRect(1);
     if (PtInRect(&a, p)) return 0;
     if (g_simple) return (PtInRect(&b, p) && EndEnabled()) ? 1 : -1;
+    if (g_tab == 1 && PtInRect(&b, p)) return 1;
     if (g_tab != 1 && PtInRect(&b, p) && (g_tab == 6 || g_tab == 2 || (g_tab == 3 ? BSel() != nullptr : EndEnabled()))) return 1;
     return -1;
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (g_taskbarMsg && m == g_taskbarMsg) { TrayUpdate(true); return 0; }
     switch (m) {
         case WM_CREATE: {
             g_main = h;
@@ -4057,7 +4371,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             CreateStartupList(h);
             CreateHistoryList(h);
             CreateSimpleList(h);
-            RebuildGdi();                                   // now also fonts + row height for the lists
+            RebuildGdi();
             ComputeChrome();
 
             SHFILEINFOW sfi{};
@@ -4068,7 +4382,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
             SHSTOCKICONINFO sii{}; sii.cbSize = sizeof sii;
             if (SUCCEEDED(SHGetStockIconInfo(SIID_USERS, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &sii))) g_userIcon = sii.iSysImageIndex;
-            {   // the gear icon of the Services console
+            {
                 wchar_t sd[MAX_PATH]; UINT len = GetSystemDirectoryW(sd, MAX_PATH);
                 ExtractIconExW((std::wstring(sd, len) + L"\\filemgmt.dll").c_str(), 0, &g_svcIcon, nullptr, 1);
             }
@@ -4076,15 +4390,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             HistoryLoad();
             UpdateMetered();
             InitDisks();
-            SetTimer(h, ID_TIMER_ETW, 60, nullptr);          // start network tracing after the window is up
+            SetTimer(h, ID_TIMER_ETW, 60, nullptr);
             g_worker = std::thread(WorkerMain);
             Layout();
             Refresh();
-            SetTimer(h, ID_TIMER, 400, nullptr);            // quick second sample so numbers appear fast
+            SetTimer(h, ID_TIMER, 400, nullptr);
             return 0;
         }
         case WM_SIZE:
-            if (w == SIZE_MINIMIZED) { KillTimer(h, ID_TIMER); g_timerSuspended = true; return 0; }   // no wake-ups while minimized
+            if (w == SIZE_MINIMIZED) {
+                KillTimer(h, ID_TIMER); g_timerSuspended = true;
+                if (g_hideMin) ShowWindow(h, SW_HIDE);
+                return 0;
+            }
             if (g_timerSuspended) {
                 g_timerSuspended = false;
                 if (!g_paused) { Refresh(); SetTimer(h, ID_TIMER, g_interval, nullptr); }
@@ -4130,6 +4448,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (g_tab == 2 && g_alist) SetFocus(g_alist);
             return 0;
         case WM_TIMER:
+            if (w == 3) { TrayUpdate(false); return 0; }
             if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); return 0; }
             if (w == ID_TIMER) {
                 if (g_firstTick) { g_firstTick = false; if (!g_paused) SetTimer(h, ID_TIMER, g_interval, nullptr); }
@@ -4148,6 +4467,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return OnNotify(nm);
         }
         case WM_COMMAND: DoCommand((int)LOWORD(w)); return 0;
+        case WM_APP + 4:
+            if (LOWORD(l) == WM_LBUTTONUP) ShowFromTray();
+            else if (LOWORD(l) == WM_RBUTTONUP) TrayMenu();
+            return 0;
         case WM_SVCERR: {
             std::unique_ptr<std::wstring> msg((std::wstring*)w);
             MessageBoxW(h, msg->c_str(), L"Task Manager", MB_OK | MB_ICONERROR);
@@ -4198,18 +4521,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 int b = g_downBtn; g_downBtn = -1; ReleaseCapture();
                 RECT br = BotRect(); InvalidateRect(h, &br, FALSE);
-                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_simple) SimpleEndTask(); else if (g_tab == 5) DEndTask(); else if (g_tab == 6) OpenServicesMsc(); else if (g_tab == 3) StartupToggle(); else if (g_tab == 2) HistoryDelete(); else EndSelectedTask(); }
+                if (HitBtn(p) == b) { if (b == 0) SetSimple(!g_simple); else if (g_simple) SimpleEndTask(); else if (g_tab == 1) ShellExecuteW(g_main, L"open", L"resmon.exe", nullptr, nullptr, SW_SHOW); else if (g_tab == 5) DEndTask(); else if (g_tab == 6) OpenServicesMsc(); else if (g_tab == 3) StartupToggle(); else if (g_tab == 2) HistoryDelete(); else EndSelectedTask(); }
             }
             return 0;
         case WM_RBUTTONUP:
             if (!g_simple && g_tab == 1) PerfContext({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
             return 0;
         case WM_ENDSESSION:
-            if (w) { Sample(); HistorySave(); }
+            if (w) { SaveSettings(); Sample(); HistorySave(); }
             return 0;
         case WM_DESTROY:
             KillTimer(h, ID_TIMER);
-            Sample();                      // pick up usage since the last refresh (e.g. while minimized)
+            SaveSettings();
+            KillTimer(h, 3);
+            TrayRemove();
+            Sample();
             HistorySave();
             PerfShutdown();
             StopEtw();
@@ -4225,10 +4551,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int nShow) {
     g_inst = hi;
-    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);     // stay responsive when the system is busy
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     typedef BOOL(WINAPI * FnDpi)(HANDLE);
     FnDpi setDpi = (FnDpi)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
-    if (setDpi) setDpi((HANDLE)-4);                                    // per-monitor v2
+    if (setDpi) setDpi((HANDLE)-4);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&icc);
@@ -4259,7 +4585,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int nShow) {
     HWND hw = CreateWindowExW(0, wc.lpszClassName, L"Task Manager", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                               CW_USEDEFAULT, CW_USEDEFAULT, S(880), S(640), nullptr, nullptr, hi, nullptr);
     if (!hw) return 1;
+    LoadSettings();
     ShowWindow(hw, nShow);
+    g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    ChangeWindowMessageFilterEx(hw, g_taskbarMsg, MSGFLT_ALLOW, nullptr);
+    TrayUpdate(true);
+    SetTimer(hw, 3, 1000, nullptr);
     UpdateWindow(hw);
 
     MSG msg;
