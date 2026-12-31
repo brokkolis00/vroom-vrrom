@@ -78,6 +78,11 @@
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "delayimp.lib")
+#pragma comment(linker, "/DELAYLOAD:dxgi.dll")
+#pragma comment(linker, "/DELAYLOAD:pdh.dll")
+#pragma comment(linker, "/DELAYLOAD:wtsapi32.dll")
+#pragma comment(linker, "/DELAYLOAD:powrprof.dll")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(linker, "/MANIFESTUAC:\"level='highestAvailable' uiAccess='false'\"")
 
@@ -513,20 +518,34 @@ static double SampleDisk() {
     return std::min(100.0, std::max(0.0, best));
 }
 static double SampleNetUtil(double dt) {
-    PMIB_IF_TABLE2 t = nullptr;
-    if (GetIfTable2(&t) != NO_ERROR || !t) return 0;
+    static std::vector<ULONG64> adapters;
+    static int age = 0;
+    if (age-- <= 0) {
+        age = 9;
+        PMIB_IF_TABLE2 t = nullptr;
+        if (GetIfTable2(&t) == NO_ERROR && t) {
+            adapters.clear();
+            for (ULONG i = 0; i < t->NumEntries; i++) {
+                const MIB_IF_ROW2& r = t->Table[i];
+                if (r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.OperStatus != IfOperStatusUp ||
+                    r.InterfaceAndOperStatusFlags.FilterInterface || !r.InterfaceAndOperStatusFlags.HardwareInterface) continue;
+                adapters.push_back(r.InterfaceLuid.Value);
+            }
+            FreeMibTable(t);
+        }
+    }
     double best = 0;
     for (auto& n : g_nifs) n.seen = false;
-    for (ULONG i = 0; i < t->NumEntries; i++) {
-        const MIB_IF_ROW2& r = t->Table[i];
-        if (r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.OperStatus != IfOperStatusUp ||
-            r.InterfaceAndOperStatusFlags.FilterInterface || !r.InterfaceAndOperStatusFlags.HardwareInterface) continue;
+    for (ULONG64 luid : adapters) {
+        MIB_IF_ROW2 r{};
+        r.InterfaceLuid.Value = luid;
+        if (GetIfEntry2(&r) != NO_ERROR || r.OperStatus != IfOperStatusUp) continue;
         NetIf* n = nullptr;
-        for (auto& x : g_nifs) if (x.luid == r.InterfaceLuid.Value) { n = &x; break; }
+        for (auto& x : g_nifs) if (x.luid == luid) { n = &x; break; }
         if (!n) {
             g_nifs.emplace_back();
             n = &g_nifs.back();
-            n->luid = r.InterfaceLuid.Value; n->type = r.Type;
+            n->luid = luid; n->type = r.Type;
             n->alias = r.Alias; n->desc = r.Description;
         }
         n->seen = true;
@@ -539,7 +558,6 @@ static double SampleNetUtil(double dt) {
         }
         n->prevIn = r.InOctets; n->prevOut = r.OutOctets; n->hasPrev = true;
     }
-    FreeMibTable(t);
     for (size_t i = g_nifs.size(); i-- > 0;) if (!g_nifs[i].seen) g_nifs.erase(g_nifs.begin() + i);
     return std::min(100.0, best);
 }
@@ -1771,7 +1789,7 @@ static void Layout() {
     }
 }
 static void ApplyColumnDefaults() {
-    for (int i = 0; i < 6; i++) ListView_SetColumnWidth(g_list, i, S(kColW[i]));
+    for (int i = 0; i < 6; i++) if (ListView_GetColumnWidth(g_list, i) > 0) ListView_SetColumnWidth(g_list, i, S(kColW[i]));
 }
 static void SetTab(int t) {
     g_tab = t;
@@ -2098,7 +2116,7 @@ static LRESULT CALLBACK PlainHeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT
 static PlainHdr g_dHdrCfg;
 static void ApplyDetailsColumns() {
     if (!g_dlist) return;
-    for (int i = 0; i < DC_N; i++) ListView_SetColumnWidth(g_dlist, i, S(kDColW[i]));
+    for (int i = 0; i < DC_N; i++) if (ListView_GetColumnWidth(g_dlist, i) > 0) ListView_SetColumnWidth(g_dlist, i, S(kDColW[i]));
 }
 static void CreateDetailsList(HWND parent) {
     g_dlist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
@@ -2430,7 +2448,14 @@ static void ServicesApply() {
     if (hh != last) { last = hh; InvalidateRect(g_slist, nullptr, FALSE); if (g_shdr) InvalidateRect(g_shdr, nullptr, FALSE); }
 }
 static void ServicesTick() { ServicesSample(); ServicesApply(); }
-static void ServicesEnter() { ServicesTick(); InvalidateRect(g_slist, nullptr, FALSE); }
+static void ServicesEnter() {
+    if (!g_svcIcon) {
+        wchar_t sd[MAX_PATH]; UINT len = GetSystemDirectoryW(sd, MAX_PATH);
+        ExtractIconExW((std::wstring(sd, len) + L"\\filemgmt.dll").c_str(), 0, &g_svcIcon, nullptr, 1);
+    }
+    ServicesTick();
+    InvalidateRect(g_slist, nullptr, FALSE);
+}
 
 static void SCellText(const Svc& s, int col, wchar_t* b, int n) {
     b[0] = 0;
@@ -2481,7 +2506,7 @@ static LRESULT ServicesCustomDraw(NMLVCUSTOMDRAW* cd) {
 static PlainHdr g_sHdrCfg;
 static void ApplyServicesColumns() {
     if (!g_slist) return;
-    for (int i = 0; i < SV_N; i++) ListView_SetColumnWidth(g_slist, i, S(kSColW[i]));
+    for (int i = 0; i < SV_N; i++) if (ListView_GetColumnWidth(g_slist, i) > 0) ListView_SetColumnWidth(g_slist, i, S(kSColW[i]));
 }
 static void CreateServicesList(HWND parent) {
     g_slist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
@@ -2953,7 +2978,7 @@ static LRESULT StartupCustomDraw(NMLVCUSTOMDRAW* cd) {
 static PlainHdr g_bHdrCfg;
 static void ApplyStartupColumns() {
     if (!g_blist) return;
-    for (int i = 0; i < ST_N; i++) ListView_SetColumnWidth(g_blist, i, S(kBColW[i]));
+    for (int i = 0; i < ST_N; i++) if (ListView_GetColumnWidth(g_blist, i) > 0) ListView_SetColumnWidth(g_blist, i, S(kBColW[i]));
 }
 static void CreateStartupList(HWND parent) {
     g_blist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
@@ -3148,7 +3173,7 @@ static LRESULT HistoryCustomDraw(NMLVCUSTOMDRAW* cd) {
 static PlainHdr g_aHdrCfg;
 static void ApplyHistoryColumns() {
     if (!g_alist) return;
-    for (int i = 0; i < AH_N; i++) ListView_SetColumnWidth(g_alist, i, S(kAColW[i]));
+    for (int i = 0; i < AH_N; i++) if (ListView_GetColumnWidth(g_alist, i) > 0) ListView_SetColumnWidth(g_alist, i, S(kAColW[i]));
 }
 static void CreateHistoryList(HWND parent) {
     g_alist = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS |
@@ -3261,7 +3286,7 @@ static void RegWrite(const wchar_t* name, DWORD v) { RegSetKeyValueW(HKEY_CURREN
 
 static void SaveSettings() {
     RECT r; GetWindowRect(g_main, &r);
-    if (IsIconic(g_main) || IsZoomed(g_main) || !IsWindowVisible(g_main)) { WINDOWPLACEMENT wp{sizeof wp}; GetWindowPlacement(g_main, &wp); r = wp.rcNormalPosition; }
+    if (IsIconic(g_main) || IsZoomed(g_main)) { WINDOWPLACEMENT wp{sizeof wp}; GetWindowPlacement(g_main, &wp); r = wp.rcNormalPosition; }
     if (g_summary) r = g_savedRc;
     if (g_simple) { RegWrite(L"SmallW", r.right - r.left); RegWrite(L"SmallH", r.bottom - r.top); r = g_fullRc; }
     RegWrite(L"X", (DWORD)r.left); RegWrite(L"Y", (DWORD)r.top); RegWrite(L"W", r.right - r.left); RegWrite(L"H", r.bottom - r.top);
@@ -3349,9 +3374,12 @@ static bool RunPopup(HWND h) {
     g_popResult = 0;
     EnableWindow(g_main, FALSE);
     ShowWindow(h, SW_SHOW);
-    MSG msg;
-    while (!g_popResult && GetMessageW(&msg, nullptr, 0, 0) > 0)
+    MSG msg{};
+    while (!g_popResult) {
+        BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got <= 0) { if (!got) PostQuitMessage((int)msg.wParam); break; }
         if (!IsDialogMessageW(h, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
     EnableWindow(g_main, TRUE);
     SetForegroundWindow(g_main);
     return g_popResult == IDOK;
@@ -4382,13 +4410,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
             SHSTOCKICONINFO sii{}; sii.cbSize = sizeof sii;
             if (SUCCEEDED(SHGetStockIconInfo(SIID_USERS, SHGSI_SYSICONINDEX | SHGSI_SMALLICON, &sii))) g_userIcon = sii.iSysImageIndex;
-            {
-                wchar_t sd[MAX_PATH]; UINT len = GetSystemDirectoryW(sd, MAX_PATH);
-                ExtractIconExW((std::wstring(sd, len) + L"\\filemgmt.dll").c_str(), 0, &g_svcIcon, nullptr, 1);
-            }
 
             HistoryLoad();
-            UpdateMetered();
             InitDisks();
             SetTimer(h, ID_TIMER_ETW, 60, nullptr);
             g_worker = std::thread(WorkerMain);
@@ -4449,7 +4472,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_TIMER:
             if (w == 3) { TrayUpdate(false); return 0; }
-            if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); return 0; }
+            if (w == ID_TIMER_ETW) { KillTimer(h, ID_TIMER_ETW); StartEtw(); UpdateMetered(); return 0; }
             if (w == ID_TIMER) {
                 if (g_firstTick) { g_firstTick = false; if (!g_paused) SetTimer(h, ID_TIMER, g_interval, nullptr); }
                 if (!IsIconic(h)) Refresh();
